@@ -235,8 +235,8 @@ var (
 	//     ldap_default_authtok = ... The name must END in the word or its
 	//     plural (DB_PASSWORDS=, API_KEYS=), so max_token_count=5 or
 	//     spec_store_bypass_disable=on are left alone. The name may be quoted
-	//     ("PASSWORD"="x", "password" = "x") and "=>" also separates (Ruby
-	//     hash: "password"=>"x").
+	//     ("PASSWORD"="x", "password" = "x", JSON-escaped \"PASSWORD\"=\"x\")
+	//     and "=>" also separates (Ruby hash: "password"=>"x").
 	//     Spaces around "=" only in the ini form (name, space, "="), so an
 	//     empty env value (GITHUB_TOKEN= HOME=/root) never takes the next
 	//     word. Group 1 is the value: a backslash-escaped quoted string, a
@@ -244,7 +244,7 @@ var (
 	//     backslash and stops at structural delimiters. redactAssignments
 	//     drops matches that would cross a string boundary.
 	assignmentRe = regexp.MustCompile(
-		`(?i)[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|secret[-_]?id|secret[-_]?key|token|authtok|api[-_]?key|access[-_]?key|private[-_]?key|signing[-_]?key|credential|_pass|_pwd|pgpass)s?["']?(?:=>[ \t]*|=|[ \t]+=>?[ \t]*)` +
+		`(?i)[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|secret[-_]?id|secret[-_]?key|token|authtok|api[-_]?key|access[-_]?key|private[-_]?key|signing[-_]?key|credential|_pass|_pwd|pgpass)s?(?:\\?["'])?(?:=>[ \t]*|=|[ \t]+=>?[ \t]*)` +
 			`(\\"` + escapedStringBody + `\\"|"(?:[^"\\\n]|\\.)+"|'[^'\n]+'|` + bareValue + `)`)
 	// [5] HashiCorp Vault tokens (service, batch, recovery) by shape.
 	vaultTokenRe = regexp.MustCompile(
@@ -353,7 +353,7 @@ func redactAssignments(b []byte) []byte {
 
 func skipAssignmentValue(b []byte, nameStart, vs, ve int) bool {
 	rawName := bytes.TrimRight(b[nameStart:vs], " \t=>")
-	name := bytes.ToLower(bytes.TrimRight(rawName, `"'`))
+	name := bytes.ToLower(bytes.TrimRight(rawName, `"'\`))
 	if nonSecretAssignmentNames[string(name)] {
 		return true
 	}
@@ -457,7 +457,8 @@ func splitWords(s string) [][]byte {
 }
 
 // wordBefore reports whether some sep in lower is preceded (after optional
-// whitespace, and with skipQuote one optional closing quote) by one of words.
+// whitespace, and with skipQuote one optional closing quote, plain or
+// backslash-escaped) by one of words.
 func wordBefore(lower []byte, sep byte, words [][]byte, skipQuote bool) bool {
 	off := 0
 	for {
@@ -471,6 +472,9 @@ func wordBefore(lower []byte, sep byte, words [][]byte, skipQuote bool) bool {
 		}
 		if skipQuote && j > 0 && (lower[j-1] == '"' || lower[j-1] == '\'') {
 			j--
+			if j > 0 && lower[j-1] == '\\' {
+				j--
+			}
 		}
 		for _, w := range words {
 			if bytes.HasSuffix(lower[:j], w) {
@@ -4017,7 +4021,7 @@ func uploadSignalSetup(linkCleanup func()) func() {
 	}
 	stopEarlySignalHandler()
 	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	signal.Notify(sigCh, terminationSignals()...)
 	go func() {
 		if _, ok := <-sigCh; ok {
 			linkCleanup()
@@ -4044,11 +4048,23 @@ var (
 	earlySig   chan os.Signal
 )
 
-// startEarlySignalHandler makes SIGINT/SIGTERM/SIGHUP run exitCleanups (and
+// terminationSignals are the signals every handler here acts on: interrupt,
+// SIGTERM (the orchestrator's pkill of a node run, timeout(1)) and SIGHUP (a
+// closed terminal or dropped ssh session). SIGHUP is left out when the run
+// was started with it ignored (nohup), so handling it does not undo nohup.
+// All handlers use this list, so handing over from one to the next never
+// leaves a signal at its default action, which skips every cleanup.
+func terminationSignals() []os.Signal {
+	sigs := []os.Signal{os.Interrupt, syscall.SIGTERM}
+	if !signal.Ignored(syscall.SIGHUP) {
+		sigs = append(sigs, syscall.SIGHUP)
+	}
+	return sigs
+}
+
+// startEarlySignalHandler makes the terminationSignals run exitCleanups (and
 // release the run lock when this run holds it) until stopEarlySignalHandler
-// is called. SIGTERM is what a node run gets from the orchestrator's pkill and
-// from timeout(1). SIGHUP is left alone when the run was started with it
-// ignored (nohup), so handling it does not undo nohup.
+// is called.
 func startEarlySignalHandler(holdsRunLock bool) {
 	earlySigMu.Lock()
 	defer earlySigMu.Unlock()
@@ -4056,11 +4072,7 @@ func startEarlySignalHandler(holdsRunLock bool) {
 		return
 	}
 	ch := make(chan os.Signal, 1)
-	sigs := []os.Signal{os.Interrupt, syscall.SIGTERM}
-	if !signal.Ignored(syscall.SIGHUP) {
-		sigs = append(sigs, syscall.SIGHUP)
-	}
-	signal.Notify(ch, sigs...)
+	signal.Notify(ch, terminationSignals()...)
 	earlySig = ch
 	go func() {
 		if _, ok := <-ch; !ok {
@@ -8175,13 +8187,13 @@ func main() {
 		exitProcess(1)
 	}
 	// ── signal handler: clean up remote processes on interrupt ───────────
-	// If the user hits Ctrl+C (or SIGTERM arrives), SSH to every host that is
+	// On Ctrl+C, SIGTERM or SIGHUP (terminationSignals), SSH to every host that is
 	// currently being collected and kill the remote weka-log-collector process
 	// and its binary. We wait for all kills to complete before exiting so we
 	// don't leave orphaned processes consuming CPU/disk on production nodes.
 	stopEarlySignalHandler()
 	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	signal.Notify(sigCh, terminationSignals()...)
 	clusterSignalHandler.Store(true)
 	go func() {
 		<-sigCh

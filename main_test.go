@@ -1082,7 +1082,7 @@ func TestRedactSensitive_PrefilterEquivalence(t *testing.T) {
 		"Proxy-Authorization: Basic " + fakePW,
 		`"DB_PASSWORDS" = "` + fakePW + `"`,
 		`{'api_key'=>'` + fakePW + `'}`,
-		`"to` + "K" + `en"="` + fakePW + `"`,
+		`"to` + "\u212a" + `en"="` + fakePW + `"`,
 		`msg="{\"secret\": \"a\\\"` + fakePW + `\"}"`,
 		"plain line without anything",
 	}, "\n")
@@ -1095,7 +1095,7 @@ func TestRedactSensitive_PrefilterEquivalence(t *testing.T) {
 		"[    1.000000] secret_key: " + fakePW + "\n[    1.000001] ok\n",
 		"{\n  \"join-secret\": [\n    \"" + fakePW + "\"\n  ],\n  \"db.passwords\": [\n    \"" + fakePW,
 		"{\"msg\": \"{\\\"x\\\": 1}\", \"db_pwd\": \"" + fakePW + "\", \"credential\": \"" + fakePW + "\"}\n",
-		"{\n  \"toKens\": [\n    \"" + fakePW + "\"\n  ]\n}\n",
+		"{\n  \"to\u212aens\": [\n    \"" + fakePW + "\"\n  ]\n}\n",
 		"{\"other\": \"ok\", \"password\": \"abc\\\"def" + fakePW,
 	}
 	inputs := [][]byte{src, []byte(strings.ToUpper(string(src))), []byte(extra)}
@@ -1373,6 +1373,9 @@ func TestRedactSensitive_QuotedNamesSplitArgsEscapedValues(t *testing.T) {
 		{"      --password\n      \"" + fakePW + " with spaces\"\n", ""},
 		{`msg="{\"password\": \"ab\\\"` + fakePW + `\", \"x\": 1}"`, `\"x\": 1`},
 		{`msg="{\"token\": \"` + fakePW + `\\\\\", \"x\": 1}"`, `\"x\": 1`},
+		{`{"cmd": "x \"password\"=\"` + fakePW + `\""}`, `{"cmd": "x \"password\"=`},
+		{`password=>` + fakePW, "password=>"},
+		{`x "password"=>"` + fakePW + `"`, ""},
 		{`{"cmd": "x --admin-password \"ab\\\"` + fakePW + `\" --y"}`, "--y"},
 		{`{"cmd": "export DB_PASSWORD=\"ab\\\"` + fakePW + `\""}`, "export DB_PASSWORD="},
 	} {
@@ -2068,33 +2071,67 @@ func TestUploadSignalSetup_UnderClusterHandler(t *testing.T) {
 
 func TestUploadSignalSetup_OwnHandler(t *testing.T) {
 	if path := os.Getenv("WLC_TEST_UPLOAD_SIG"); path != "" {
+		// As in a run: the early handler first, then the upload handler
+		// takes over. Every termination signal must stay handled.
+		startEarlySignalHandler(false)
 		undo := uploadSignalSetup(func() { os.Remove(path) })
 		defer undo()
 		_ = os.WriteFile(path+".ready", nil, 0644)
 		time.Sleep(10 * time.Second)
 		os.Exit(7)
 	}
-	dir := t.TempDir()
-	path := filepath.Join(dir, "staged")
-	_ = os.WriteFile(path, []byte("x"), 0644)
-	cmd := exec.Command(os.Args[0], "-test.run=^TestUploadSignalSetup_OwnHandler$")
-	cmd.Env = append(os.Environ(), "WLC_TEST_UPLOAD_SIG="+path)
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	for i := 0; i < 100; i++ {
-		if _, err := os.Stat(path + ".ready"); err == nil {
-			break
+	for _, sig := range []os.Signal{os.Interrupt, syscall.SIGTERM, syscall.SIGHUP} {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "staged")
+		_ = os.WriteFile(path, []byte("x"), 0644)
+		cmd := exec.Command(os.Args[0], "-test.run=^TestUploadSignalSetup_OwnHandler$")
+		cmd.Env = append(os.Environ(), "WLC_TEST_UPLOAD_SIG="+path)
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
 		}
-		time.Sleep(50 * time.Millisecond)
+		for i := 0; i < 100; i++ {
+			if _, err := os.Stat(path + ".ready"); err == nil {
+				break
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		_ = cmd.Process.Signal(sig)
+		err := cmd.Wait()
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+			t.Errorf("%v: want exit 1 from the upload handler, got %v", sig, err)
+		}
+		if _, statErr := os.Stat(path); !os.IsNotExist(statErr) {
+			t.Errorf("%v: staged file not cleaned up", sig)
+		}
 	}
-	_ = cmd.Process.Signal(os.Interrupt)
-	err := cmd.Wait()
-	var exitErr *exec.ExitError
-	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
-		t.Errorf("want exit 1 from the upload handler, got %v", err)
+}
+
+// Under nohup SIGHUP stays ignored; otherwise every handler takes it.
+func TestTerminationSignals(t *testing.T) {
+	if os.Getenv("WLC_TEST_TERMSIGS") == "child" {
+		for _, s := range terminationSignals() {
+			if s == syscall.SIGHUP {
+				os.Exit(10)
+			}
+		}
+		os.Exit(11)
 	}
-	if _, statErr := os.Stat(path); !os.IsNotExist(statErr) {
-		t.Errorf("staged file not cleaned up")
+	for _, c := range []struct {
+		nohup bool
+		want  int
+	}{{false, 10}, {true, 11}} {
+		args := []string{os.Args[0], "-test.run=^TestTerminationSignals$"}
+		if c.nohup {
+			args = append([]string{"nohup"}, args...)
+		}
+		cmd := exec.Command(args[0], args[1:]...)
+		cmd.Env = append(os.Environ(), "WLC_TEST_TERMSIGS=child")
+		cmd.Dir = t.TempDir() // nohup may write nohup.out here
+		err := cmd.Run()
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != c.want {
+			t.Errorf("nohup=%v: want exit %d, got %v", c.nohup, c.want, err)
+		}
 	}
 }
