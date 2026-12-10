@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -1730,6 +1731,163 @@ func TestRunTraceExtractor_LocalWindowEndFixed(t *testing.T) {
 	}
 	if !strings.Contains(log, "--to "+end.Format(time.RFC3339)) {
 		t.Errorf("extractor did not get the fixed window end:\n%s", log)
+	}
+}
+
+// The manifest's traces object records the window the extractor was given,
+// also when --local leaves the manifest's own "to" empty.
+func TestRunTraceExtractor_RecordsWindow(t *testing.T) {
+	end := time.Date(2026, 11, 28, 10, 0, 0, 0, time.FixedZone("x", 3600))
+	old := traceWindowEnd
+	traceWindowEnd = end
+	defer func() { traceWindowEnd = old }()
+	oldPath, oldTimeout := resolvedTraceExtractorPath, traceTimeout
+	resolvedTraceExtractorPath, traceTimeout = writeFakeExtractor(t, sampleExtractorOutput, 0, 0), time.Minute
+	defer func() { resolvedTraceExtractorPath, traceTimeout = oldPath, oldTimeout }()
+
+	tw := tar.NewWriter(io.Discard)
+	res := runTraceExtractor(tw, "root", "h1", end.Add(-time.Hour), time.Time{})
+	if res.From != "2026-11-28T08:00:00Z" || res.To != "2026-11-28T09:00:00Z" {
+		t.Errorf("window not recorded in UTC: from %q to %q", res.From, res.To)
+	}
+}
+
+func TestDisplayArgs(t *testing.T) {
+	got := displayArgs([]string{"--verbose", "--filter", "container=compute0 and slot=1", "--to", "2026-12-10T14:13:25+01:00", "it's", ""})
+	want := `--verbose --filter 'container=compute0 and slot=1' --to 2026-12-10T14:13:25+01:00 'it'\''s' ''`
+	if got != want {
+		t.Errorf("got  %s\nwant %s", got, want)
+	}
+}
+
+func TestSSHArgs_LogLevelError(t *testing.T) {
+	if !strings.Contains(strings.Join(sshArgs(), " "), "-o LogLevel=ERROR") {
+		t.Errorf("sshArgs without LogLevel=ERROR: %v", sshArgs())
+	}
+}
+
+// WEKA 5.1.50's CLI ends error text with a NUL byte; a NUL in the first 8 KB
+// makes the archiver treat the file as binary and skip redaction.
+func TestCommandFileContent_NoNUL(t *testing.T) {
+	spec := CommandSpec{Name: "x", Cmd: "weka s3 bucket list"}
+	got := commandFileContent(spec, []byte("a\x00b password: "+fakePW+"\n"), "error: no container\n\x00")
+	if bytes.IndexByte(got, 0) >= 0 || !isLikelyText(got) {
+		t.Fatalf("NUL left in command file: %q", got)
+	}
+	if red := string(redactSensitive(got)); strings.Contains(red, fakePW) {
+		t.Errorf("command file not redacted: %q", red)
+	}
+}
+
+func TestRunCommand_StripsNULFromStderr(t *testing.T) {
+	res, _ := runCommand(CommandSpec{Name: "x", Cmd: `printf 'error: no container\n\000' >&2; exit 3`}, 10*time.Second)
+	if res.ExitCode != 3 || res.Error != "error: no container" {
+		t.Errorf("got exit %d error %q", res.ExitCode, res.Error)
+	}
+}
+
+// An interrupted run removes its unfinished output file; a finished one stays.
+func TestRemoveOnInterrupt(t *testing.T) {
+	exitCleanupsMu.Lock()
+	saved := exitCleanups
+	exitCleanups = nil
+	exitCleanupsMu.Unlock()
+	defer func() {
+		exitCleanupsMu.Lock()
+		exitCleanups = saved
+		exitCleanupsMu.Unlock()
+	}()
+	dir := t.TempDir()
+	unfinished, finished := filepath.Join(dir, "a.tar.gz"), filepath.Join(dir, "b.tar.gz")
+	_ = os.WriteFile(unfinished, nil, 0644)
+	_ = os.WriteFile(finished, []byte("x"), 0644)
+	removeOnInterrupt(unfinished)
+	removeOnInterrupt(finished)()
+	runExitCleanups()
+	if _, err := os.Stat(unfinished); !os.IsNotExist(err) {
+		t.Errorf("unfinished output kept: %v", err)
+	}
+	if _, err := os.Stat(finished); err != nil {
+		t.Errorf("finished output removed: %v", err)
+	}
+}
+
+// A node run terminated during the trace step (the orchestrator's pkill,
+// timeout(1), a dropped terminal) kills the extractor and removes its temp
+// dir; under nohup, SIGHUP is still ignored.
+func TestTraceStepTerminated(t *testing.T) {
+	if os.Getenv("WLC_TEST_TRACE_SIG") == "child" {
+		resolvedTraceExtractorPath = os.Getenv("WLC_TEST_EXTRACTOR")
+		traceTimeout = time.Minute
+		startEarlySignalHandler(false)
+		runTraceExtractor(tar.NewWriter(io.Discard), "root", "h1", time.Now().Add(-time.Minute), time.Now())
+		// A real run keeps collecting after the trace step; the handler,
+		// which unblocked the step by killing the extractor, exits first.
+		time.Sleep(5 * time.Second)
+		os.Exit(7)
+	}
+	for _, c := range []struct {
+		name   string
+		sig    os.Signal
+		nohup  bool
+		killed bool
+	}{
+		{"SIGTERM", syscall.SIGTERM, false, true},
+		{"SIGHUP", syscall.SIGHUP, false, true},
+		{"SIGHUP under nohup", syscall.SIGHUP, true, false},
+	} {
+		dir := t.TempDir()
+		ready := filepath.Join(dir, "ready")
+		extractor := filepath.Join(dir, "extractor")
+		script := "#!/bin/sh\necho partial > partial.tar.gz\necho $$ > " + shellQuote(ready) + "\nexec sleep 30\n"
+		if err := os.WriteFile(extractor, []byte(script), 0755); err != nil {
+			t.Fatal(err)
+		}
+		args := []string{os.Args[0], "-test.run=^TestTraceStepTerminated$"}
+		if c.nohup {
+			args = append([]string{"nohup"}, args...)
+		}
+		cmd := exec.Command(args[0], args[1:]...)
+		cmd.Env = append(os.Environ(), "WLC_TEST_TRACE_SIG=child", "WLC_TEST_EXTRACTOR="+extractor, "TMPDIR="+dir)
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		var pid int
+		for i := 0; i < 200 && pid == 0; i++ {
+			if b, err := os.ReadFile(ready); err == nil {
+				fmt.Sscanf(string(b), "%d", &pid)
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		if pid == 0 {
+			_ = cmd.Process.Kill()
+			t.Fatalf("%s: extractor did not start", c.name)
+		}
+		_ = cmd.Process.Signal(c.sig)
+		if !c.killed {
+			time.Sleep(500 * time.Millisecond)
+			if syscall.Kill(pid, 0) != nil {
+				t.Errorf("%s: extractor stopped although SIGHUP is ignored", c.name)
+			}
+			_ = cmd.Process.Signal(syscall.SIGTERM)
+		}
+		err := cmd.Wait()
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+			t.Errorf("%s: want exit 1 from the handler, got %v", c.name, err)
+		}
+		gone := false
+		for i := 0; i < 40 && !gone; i++ {
+			gone = syscall.Kill(pid, 0) != nil
+			time.Sleep(25 * time.Millisecond)
+		}
+		if !gone {
+			_ = syscall.Kill(pid, syscall.SIGKILL)
+			t.Errorf("%s: extractor still running after the run ended", c.name)
+		}
+		if left, _ := filepath.Glob(filepath.Join(dir, "wlc-traces-*")); len(left) > 0 {
+			t.Errorf("%s: temp dir left behind: %v", c.name, left)
+		}
 	}
 }
 

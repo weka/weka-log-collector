@@ -2608,6 +2608,8 @@ type TraceResult struct {
 	ExitCode      int      `json:"exit_code,omitempty"`
 	Duration      string   `json:"duration,omitempty"`
 	Archives      []string `json:"archives,omitempty"`
+	From          string   `json:"from,omitempty"` // window given to trace_extractor (UTC)
+	To            string   `json:"to,omitempty"`
 }
 
 // ── progress output ───────────────────────────────────────────────────────────
@@ -2687,12 +2689,17 @@ type cmdOutput struct {
 // commandFileContent builds the bytes written to a collected output file.
 // Always prepends "# command: <cmd>\n" so the file is self-documenting.
 // If the command failed, "# error: <msg>\n" is added to the header.
+// commandFileContent is the saved file for one command: header lines, then its
+// output. Command output is text, so NUL bytes are removed from the error
+// text and replaced by spaces in the output: the archiver treats a file with a
+// NUL in its first 8 KB as binary and then skips redaction and the
+// anonymizer's IP/MAC passes (WEKA 5.1.50's CLI ends its error text with one).
 func commandFileContent(spec CommandSpec, out []byte, errStr string) []byte {
 	header := "# command: " + spec.Cmd + "\n"
 	if errStr != "" {
-		header += "# error: " + errStr + "\n"
+		header += "# error: " + strings.ReplaceAll(errStr, "\x00", "") + "\n"
 	}
-	return append([]byte(header), out...)
+	return append([]byte(header), bytes.ReplaceAll(out, []byte{0}, []byte(" "))...)
 }
 
 // returns results in the same order as specs. It is safe to call from a single
@@ -2751,9 +2758,11 @@ func runCommand(spec CommandSpec, timeout time.Duration) (CommandResult, []byte)
 	if err != nil {
 		if exitErr, ok := err.(*exec.ExitError); ok {
 			result.ExitCode = exitErr.ExitCode()
-			// Include stderr in output for diagnosis
+			// Include stderr in output for diagnosis. WEKA 5.1.50's CLI ends
+			// its error text with a NUL byte; drop NULs so the text prints
+			// cleanly and the command file is not taken for binary.
 			if len(exitErr.Stderr) > 0 {
-				result.Error = strings.TrimSpace(string(exitErr.Stderr))
+				result.Error = strings.TrimSpace(strings.ReplaceAll(string(exitErr.Stderr), "\x00", ""))
 			} else {
 				result.Error = err.Error()
 			}
@@ -3964,6 +3973,20 @@ func exitProcess(code int) {
 	os.Exit(code)
 }
 
+// removeOnInterrupt registers an exit cleanup that removes the output file
+// at path if the run ends (interrupt, termination, error exit) before the
+// archive is finished: an empty or truncated .tar.gz is worse than none.
+// Call the returned func once the archive is complete.
+func removeOnInterrupt(path string) (done func()) {
+	var finished atomic.Bool
+	addExitCleanup(func() {
+		if !finished.Load() {
+			os.Remove(path)
+		}
+	})
+	return func() { finished.Store(true) }
+}
+
 // uploadSignalSetup arranges Ctrl-C cleanup of an upload's staged files and
 // returns a function that undoes it. Under the cluster handler (cluster
 // --upload, where the orchestrator uploads its own bundle while remote nodes
@@ -4004,8 +4027,11 @@ var (
 	earlySig   chan os.Signal
 )
 
-// startEarlySignalHandler makes SIGINT/SIGTERM run exitCleanups (and release
-// the run lock when this run holds it) until stopEarlySignalHandler is called.
+// startEarlySignalHandler makes SIGINT/SIGTERM/SIGHUP run exitCleanups (and
+// release the run lock when this run holds it) until stopEarlySignalHandler
+// is called. SIGTERM is what a node run gets from the orchestrator's pkill and
+// from timeout(1). SIGHUP is left alone when the run was started with it
+// ignored (nohup), so handling it does not undo nohup.
 func startEarlySignalHandler(holdsRunLock bool) {
 	earlySigMu.Lock()
 	defer earlySigMu.Unlock()
@@ -4013,7 +4039,11 @@ func startEarlySignalHandler(holdsRunLock bool) {
 		return
 	}
 	ch := make(chan os.Signal, 1)
-	signal.Notify(ch, os.Interrupt, syscall.SIGTERM)
+	sigs := []os.Signal{os.Interrupt, syscall.SIGTERM}
+	if !signal.Ignored(syscall.SIGHUP) {
+		sigs = append(sigs, syscall.SIGHUP)
+	}
+	signal.Notify(ch, sigs...)
 	earlySig = ch
 	go func() {
 		if _, ok := <-ch; !ok {
@@ -4081,11 +4111,18 @@ func scpRemote(host, path string) string {
 // User is passed via -o User= so the host argument can be a bare address with
 // no user@ prefix — this avoids SSH's failure to resolve bracketed IPv6 in
 // the user@[IPv6] compound argument form.
+//
+// LogLevel=ERROR drops ssh's own notices such as "Warning: Permanently added
+// ... to the list of known hosts" (printed on every connection when the
+// user's config does not keep known hosts), which otherwise became the first
+// line, and so the reported reason, of every failure. Errors ("Permission
+// denied", "Connection timed out") and remote output are kept.
 func sshArgs() []string {
 	return []string{
 		"-o", "StrictHostKeyChecking=no",
 		"-o", "ConnectTimeout=30",
 		"-o", "BatchMode=yes",
+		"-o", "LogLevel=ERROR",
 		"-o", "User=" + sshUser(),
 	}
 }
@@ -4099,6 +4136,7 @@ func probeSSHAccess(host string) error {
 		"-o", "StrictHostKeyChecking=no",
 		"-o", "ConnectTimeout=5",
 		"-o", "BatchMode=yes",
+		"-o", "LogLevel=ERROR",
 		"-o", "User=" + sshUser(),
 		sshTarget(host), "true",
 	}
@@ -4395,6 +4433,14 @@ func runTraceExtractor(tw *tar.Writer, archiveRoot, pathHostname string, from, t
 	if !end.IsZero() {
 		args = append(args, "--to", end.Format(time.RFC3339))
 	}
+	// The window the extractor was given; with --local and no --end-time the
+	// manifest's own "to" stays empty ("now"), so record it here.
+	if !from.IsZero() {
+		res.From = from.UTC().Format(time.RFC3339)
+	}
+	if !end.IsZero() {
+		res.To = end.UTC().Format(time.RFC3339)
+	}
 
 	tmpDir, err := os.MkdirTemp("", "wlc-traces-*")
 	if err != nil {
@@ -4405,14 +4451,37 @@ func runTraceExtractor(tw *tar.Writer, archiveRoot, pathHostname string, from, t
 	}
 	defer os.RemoveAll(tmpDir)
 
-	logf("[traces] running trace_extractor %s", strings.Join(args, " "))
+	logf("[traces] running trace_extractor %s", displayArgs(args))
 	ctx, cancel := context.WithTimeout(context.Background(), traceTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, resolvedTraceExtractorPath, args...)
 	cmd.Dir = tmpDir
 	cmd.WaitDelay = 10 * time.Second
+	// If the run is interrupted or terminated (Ctrl-C, the orchestrator's
+	// pkill, timeout(1)), stop the extractor and remove its partial output:
+	// several hundred MB per node otherwise stay in $TMPDIR. A plain kill
+	// would orphan the extractor, still writing into the removed directory.
+	var procMu sync.Mutex
+	var proc *os.Process
+	addExitCleanup(func() {
+		procMu.Lock()
+		if proc != nil {
+			_ = proc.Kill()
+		}
+		procMu.Unlock()
+		os.RemoveAll(tmpDir)
+	})
+	var outBuf bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &outBuf, &outBuf
 	start := time.Now()
-	out, runErr := cmd.CombinedOutput()
+	runErr := cmd.Start()
+	if runErr == nil {
+		procMu.Lock()
+		proc = cmd.Process
+		procMu.Unlock()
+		runErr = cmd.Wait()
+	}
+	out := outBuf.Bytes()
 	res.Duration = time.Since(start).Round(time.Second).String()
 	shardFilesSeen, shardFilesUnparsed := parseExtractorOutput(string(out), res)
 
@@ -4444,7 +4513,7 @@ func runTraceExtractor(tw *tar.Writer, archiveRoot, pathHostname string, from, t
 		res.Shards, res.Histograms = 0, 0
 	}
 
-	logHeader := fmt.Sprintf("command: %s %s\n", resolvedTraceExtractorPath, strings.Join(args, " "))
+	logHeader := fmt.Sprintf("command: %s %s\n", resolvedTraceExtractorPath, displayArgs(args))
 	if traceExtractorSource != "" && traceExtractorSource != resolvedTraceExtractorPath {
 		logHeader += fmt.Sprintf("source: %s (run from a copy: not executable)\n", traceExtractorSource)
 	}
@@ -5959,6 +6028,21 @@ type kubectlRunner struct {
 // safe for embedding in a shell command string.
 func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// displayArgs joins args for log output so the line can be pasted into a
+// shell: an argument with spaces or shell characters is single-quoted.
+func displayArgs(args []string) string {
+	parts := make([]string, len(args))
+	for i, a := range args {
+		if a == "" || strings.IndexFunc(a, func(r rune) bool {
+			return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("-_./:=,+@%", r))
+		}) >= 0 {
+			a = shellQuote(a)
+		}
+		parts[i] = a
+	}
+	return strings.Join(parts, " ")
 }
 
 func shellJoin(args []string) string {
@@ -7643,6 +7727,13 @@ func main() {
 		defer releaseRunLock()
 	}
 
+	// Until a more specific handler takes over (the cluster handler, or
+	// uploadBundle's), an interrupt or termination runs the exit cleanups:
+	// the trace step's temp dir and extractor, an extractor copy, an
+	// unfinished output file. Without it a node killed by the orchestrator's
+	// pkill or by timeout(1) left its partial trace archive in $TMPDIR.
+	startEarlySignalHandler(!*nodeOnly)
+
 	// ── open debug log file ───────────────────────────────────────────────
 	// Skip when output is stdout (--output -): this is a remote node collection
 	// invoked by the orchestrator via SSH. The orchestrator has its own debug log;
@@ -7771,9 +7862,6 @@ func main() {
 			traceExtractorSource = resolvedTraceExtractorPath
 			if p != resolvedTraceExtractorPath {
 				logf("Traces:   %s is not executable; running a copy (%s)", resolvedTraceExtractorPath, p)
-				// Until a more specific handler takes over (the cluster
-				// handler, or uploadBundle's), Ctrl-C removes the copy.
-				startEarlySignalHandler(!*nodeOnly)
 			}
 			resolvedTraceExtractorPath = p
 		}
@@ -8476,6 +8564,7 @@ func writeArchive(outPath string, toStdout bool, profile string, from, to time.T
 	var outWriter io.Writer
 	var outDesc string
 
+	archiveDone := func() {}
 	if toStdout {
 		outWriter = os.Stdout
 		outDesc = "<stdout>"
@@ -8487,6 +8576,7 @@ func writeArchive(outPath string, toStdout bool, profile string, from, to time.T
 			exitProcess(1)
 		}
 		defer f.Close()
+		archiveDone = removeOnInterrupt(outPath)
 		outWriter = f
 		outDesc = outPath
 	}
@@ -8553,6 +8643,7 @@ func writeArchive(outPath string, toStdout bool, profile string, from, to time.T
 	if err := finalize(); err != nil {
 		errorf("Finalizing archive: %v", err)
 	}
+	archiveDone()
 
 	logf("\nCollection complete → %s", outDesc)
 	logf("  Commands: %d total, %d failed", manifest.TotalCommands+clusterTotal, manifest.FailedCommands+clusterFailed)
@@ -8668,6 +8759,7 @@ func writeMergedArchive(outPath string, toStdout bool, results []HostResult, pro
 	var outWriter io.Writer
 	var outDesc string
 
+	archiveDone := func() {}
 	if toStdout {
 		outWriter = os.Stdout
 		outDesc = "<stdout>"
@@ -8679,6 +8771,7 @@ func writeMergedArchive(outPath string, toStdout bool, results []HostResult, pro
 			exitProcess(1)
 		}
 		defer f.Close()
+		archiveDone = removeOnInterrupt(outPath)
 		outWriter = f
 		outDesc = outPath
 	}
@@ -8834,6 +8927,7 @@ func writeMergedArchive(outPath string, toStdout bool, results []HostResult, pro
 	if err := finalize(); err != nil {
 		errorf("Finalizing archive: %v", err)
 	}
+	archiveDone()
 
 	elapsed := time.Since(collectionStart).Round(time.Second)
 	logf("\nCluster collection complete → %s", outDesc)
