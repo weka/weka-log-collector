@@ -111,8 +111,16 @@ var (
 	jsonSingleQuotedValueRe = regexp.MustCompile(
 		`(?i)('[\w.-]*(?:password|passwd|pwd|pass|token|secret|api[-_]?key|auth|credential|private[-_]?key|access[-_]?key|signing[-_]?key)[\w.-]*'[ \t]*:[ \t]*)'[^'\n]*'`)
 	jsonEscapedValueRe = regexp.MustCompile(
-		`(?i)(\\"[\w.-]*(?:password|passwd|pwd|pass|token|secret|api[-_]?key|auth|credential|private[-_]?key|access[-_]?key|signing[-_]?key)[\w.-]*\\"[ \t]*:[ \t]*\\")(?:[^"\\\n]|\\[^"\n])*(\\")`)
+		`(?i)(\\"[\w.-]*(?:password|passwd|pwd|pass|token|secret|api[-_]?key|auth|credential|private[-_]?key|access[-_]?key|signing[-_]?key)[\w.-]*\\"[ \t]*:[ \t]*\\")` +
+			escapedStringBody + `(\\")`)
 )
+
+// escapedStringBody is the inside of a string written in JSON-escaped form
+// (JSON inside a JSON string, \"...\"). It honours the inner escapes, so a
+// secret holding an escaped quote (\\\") or backslash (\\\\) is read to its
+// real end. The simpler body (any \x pair) is the fallback for text that is
+// not escaped consistently, so nothing is redacted less than before.
+const escapedStringBody = `(?:(?:[^"\\\n]|\\\\(?:\\\\|\\"|[^"\\\n])|\\[^"\\\n])*|(?:[^"\\\n]|\\[^"\n])*)`
 
 // jsonSensitiveArrayRe matches a JSON `"key": [...]` pair where the key contains
 // a credential-like substring and the value is a JSON array. Needed for fields
@@ -219,14 +227,16 @@ var (
 	// ("cmd --join-secret ", next) is not taken as one. Double-quoted values
 	// honour backslash escapes.
 	cliFlagQuotedRe = regexp.MustCompile(
-		`(?i)(--[a-z0-9_-]*(?:password|passwd|pwd|pass|token|secret|api[-_]?key|auth|credential|private[-_]?key|access[-_]?key|signing[-_]?key)[a-z0-9_-]*(?:=|[ \t]+))(?:"(?:[^"\\\n]|\\.)+"|'[^'\n]+'|\\"(?:[^"\\\n]|\\[^"\n])*\\")([\s;|&)'",]|$)`)
+		`(?i)(--[a-z0-9_-]*(?:password|passwd|pwd|pass|token|secret|api[-_]?key|auth|credential|private[-_]?key|access[-_]?key|signing[-_]?key)[a-z0-9_-]*(?:=|[ \t]+))(?:"(?:[^"\\\n]|\\.)+"|'[^'\n]+'|\\"` + escapedStringBody + `\\")([\s;|&)'",]|$)`)
 	srtTokenRe = regexp.MustCompile(
 		`\bSRT[A-Za-z0-9+/._=-]{20,}`)
 	// [4] NAME=value (shell env, ini, URL query) where NAME ends in a
 	//     credential word: VAULT_TOKEN=..., DB_PASS=..., password = ...,
 	//     ldap_default_authtok = ... The name must END in the word or its
 	//     plural (DB_PASSWORDS=, API_KEYS=), so max_token_count=5 or
-	//     spec_store_bypass_disable=on are left alone.
+	//     spec_store_bypass_disable=on are left alone. The name may be quoted
+	//     ("PASSWORD"="x", "password" = "x") and "=>" also separates (Ruby
+	//     hash: "password"=>"x").
 	//     Spaces around "=" only in the ini form (name, space, "="), so an
 	//     empty env value (GITHUB_TOKEN= HOME=/root) never takes the next
 	//     word. Group 1 is the value: a backslash-escaped quoted string, a
@@ -234,8 +244,8 @@ var (
 	//     backslash and stops at structural delimiters. redactAssignments
 	//     drops matches that would cross a string boundary.
 	assignmentRe = regexp.MustCompile(
-		`(?i)[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|secret[-_]?id|secret[-_]?key|token|authtok|api[-_]?key|access[-_]?key|private[-_]?key|signing[-_]?key|credential|_pass|_pwd|pgpass)s?(?:=|[ \t]+=[ \t]*)` +
-			`(\\"[^"\\\n]+\\"|"(?:[^"\\\n]|\\.)+"|'[^'\n]+'|` + bareValue + `)`)
+		`(?i)[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|secret[-_]?id|secret[-_]?key|token|authtok|api[-_]?key|access[-_]?key|private[-_]?key|signing[-_]?key|credential|_pass|_pwd|pgpass)s?["']?(?:=>[ \t]*|=|[ \t]+=>?[ \t]*)` +
+			`(\\"` + escapedStringBody + `\\"|"(?:[^"\\\n]|\\.)+"|'[^'\n]+'|` + bareValue + `)`)
 	// [5] HashiCorp Vault tokens (service, batch, recovery) by shape.
 	vaultTokenRe = regexp.MustCompile(
 		`\bhv[sbr]\.[A-Za-z0-9_-]{20,}`)
@@ -342,9 +352,17 @@ func redactAssignments(b []byte) []byte {
 }
 
 func skipAssignmentValue(b []byte, nameStart, vs, ve int) bool {
-	name := bytes.ToLower(bytes.TrimRight(b[nameStart:vs], " \t="))
+	rawName := bytes.TrimRight(b[nameStart:vs], " \t=>")
+	name := bytes.ToLower(bytes.TrimRight(rawName, `"'`))
 	if nonSecretAssignmentNames[string(name)] {
 		return true
+	}
+	// A quoted name ("PASSWORD"="x", "password" => "x") is an assignment in
+	// its own right, not the end of a string the name sits in.
+	quotedName := false
+	if n := len(rawName); n > 0 && nameStart > 0 {
+		c := rawName[n-1]
+		quotedName = (c == '"' || c == '\'') && b[nameStart-1] == c
 	}
 	v := b[vs:ve]
 	// Already redacted by an earlier pass (--token=[REDACTED]).
@@ -362,7 +380,7 @@ func skipAssignmentValue(b []byte, nameStart, vs, ve int) bool {
 	}
 	// The name sits right after a quote of the same kind, so this "value"
 	// starts with the closing quote of the string the name is in.
-	if nameStart >= len(quote) && bytes.Equal(b[nameStart-len(quote):nameStart], quote) {
+	if !quotedName && nameStart >= len(quote) && bytes.Equal(b[nameStart-len(quote):nameStart], quote) {
 		return true
 	}
 	// A "value" that is only punctuation (",", ", ", "]," ...) is the end of
@@ -439,8 +457,8 @@ func splitWords(s string) [][]byte {
 }
 
 // wordBefore reports whether some sep in lower is preceded (after optional
-// spaces/tabs) by one of words.
-func wordBefore(lower []byte, sep byte, words [][]byte) bool {
+// whitespace, and with skipQuote one optional closing quote) by one of words.
+func wordBefore(lower []byte, sep byte, words [][]byte, skipQuote bool) bool {
 	off := 0
 	for {
 		i := bytes.IndexByte(lower[off:], sep)
@@ -449,6 +467,9 @@ func wordBefore(lower []byte, sep byte, words [][]byte) bool {
 		}
 		j := off + i
 		for j > 0 && isRegexpSpace(lower[j-1]) {
+			j--
+		}
+		if skipQuote && j > 0 && (lower[j-1] == '"' || lower[j-1] == '\'') {
 			j--
 		}
 		for _, w := range words {
@@ -544,7 +565,7 @@ func asciiLower(b []byte) []byte {
 func redactLine(line, lower []byte, isJSONDoc, filtered bool) []byte {
 	has := func(s string) bool { return !filtered || bytes.Contains(lower, []byte(s)) }
 	hasByte := func(c byte) bool { return !filtered || bytes.IndexByte(lower, c) >= 0 }
-	if !isJSONDoc && (!filtered || wordBefore(lower, ':', keyWordsBeforeColon)) {
+	if !isJSONDoc && (!filtered || wordBefore(lower, ':', keyWordsBeforeColon, false)) {
 		line = redactSensitiveYAMLLine(line)
 	}
 	if !filtered || hasQuotedCredentialKey(lower, '"') {
@@ -566,7 +587,7 @@ func redactLine(line, lower []byte, isJSONDoc, filtered bool) []byte {
 	if has("srt") {
 		line = srtTokenRe.ReplaceAll(line, []byte("[REDACTED]"))
 	}
-	if !filtered || wordBefore(lower, '=', keyWordsBeforeEquals) {
+	if !filtered || wordBefore(lower, '=', keyWordsBeforeEquals, true) {
 		line = redactAssignments(line)
 	}
 	if has("hvs.") || has("hvb.") || has("hvr.") {
@@ -641,9 +662,9 @@ var bareCredentialFlagRe = regexp.MustCompile(
 
 // redactSplitFlagValues handles argv printed one element per line, as in
 // kubectl describe Args/Command: a line whose last token is a credential flag
-// without a value ("--api-token") has the first token of the next line
-// redacted, unless that token is another option. All other patterns stay on
-// one line.
+// without a value ("--api-token") has the next line, which holds the whole
+// value (spaces and quotes included), redacted unless it is another option.
+// All other patterns stay on one line.
 func redactSplitFlagValues(b []byte) []byte {
 	if !bytes.Contains(b, []byte("--")) {
 		return b
@@ -660,7 +681,7 @@ func redactSplitFlagValues(b []byte) []byte {
 		}
 		line := b[start:end]
 		if prevFlag {
-			if red, ok := redactFirstToken(line); ok {
+			if red, ok := redactArgValue(line); ok {
 				out = append(out, b[last:start]...)
 				out = append(out, red...)
 				last = end
@@ -684,21 +705,17 @@ func endsWithBareCredentialFlag(line []byte) bool {
 	return len(tok) > 2 && tok[0] == '-' && tok[1] == '-' && bareCredentialFlagRe.Match(tok)
 }
 
-// redactFirstToken replaces the first word of line with [REDACTED] unless it
-// is empty, an option (-x/--x) or already redacted.
-func redactFirstToken(line []byte) ([]byte, bool) {
+// redactArgValue replaces the value on line (everything after the indent,
+// up to trailing whitespace) with [REDACTED] unless the line is empty, an
+// option (-x/--x) or already redacted. An argv element printed on its own
+// line can hold spaces and quotes, so the whole line is the value.
+func redactArgValue(line []byte) ([]byte, bool) {
 	i := 0
 	for i < len(line) && (line[i] == ' ' || line[i] == '\t') {
 		i++
 	}
-	if i == len(line) || line[i] == '-' || line[i] == '\r' || bytes.HasPrefix(line[i:], []byte("[REDACTED]")) {
-		return line, false
-	}
-	j := i
-	for j < len(line) && !bytes.ContainsRune([]byte(" \t\r\"',;"), rune(line[j])) {
-		j++
-	}
-	if j == i {
+	j := len(bytes.TrimRight(line, " \t\r"))
+	if j <= i || line[i] == '-' || bytes.HasPrefix(line[i:], []byte("[REDACTED]")) {
 		return line, false
 	}
 	out := append(append(append([]byte{}, line[:i]...), "[REDACTED]"...), line[j:]...)

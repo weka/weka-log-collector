@@ -1080,6 +1080,10 @@ func TestRedactSensitive_PrefilterEquivalence(t *testing.T) {
 		"weka local resources join-secret --purge " + fakePW,
 		"x --admin-password \"" + fakePW + "\" --y",
 		"Proxy-Authorization: Basic " + fakePW,
+		`"DB_PASSWORDS" = "` + fakePW + `"`,
+		`{'api_key'=>'` + fakePW + `'}`,
+		`"to` + "K" + `en"="` + fakePW + `"`,
+		`msg="{\"secret\": \"a\\\"` + fakePW + `\"}"`,
 		"plain line without anything",
 	}, "\n")
 	// Content starting with { or [ takes the JSON branches of both
@@ -1355,6 +1359,36 @@ func TestRedactSensitive_InvalidJSONGetsArrayPass(t *testing.T) {
 // Credential forms that other patterns already covered for the same name:
 // positional join secrets on the weka CLI, quoted flag values, secret_key,
 // passphrase, other Authorization schemes and hyphenated or dotted JSON keys.
+// Seventh Bugbot pass: quoted assignment names, argv values with spaces on
+// their own line, and escaped-JSON values holding an escaped quote.
+func TestRedactSensitive_QuotedNamesSplitArgsEscapedValues(t *testing.T) {
+	for _, c := range []struct{ in, keep string }{
+		{`"PASSWORD"="` + fakePW + `"`, ""},
+		{`export "DB_PASSWORD"="` + fakePW + `"`, "export"},
+		{`{"password"=>"` + fakePW + `", "user"=>"x"}`, `"user"=>"x"`},
+		{`{"password" => "` + fakePW + `"}`, ""},
+		{`"password" = "` + fakePW + `"`, ""},
+		{`'secret'='` + fakePW + `'`, ""},
+		{"    Args:\n      --api-token\n      " + fakePW + " tail of the value\n      --other\n", "--other"},
+		{"      --password\n      \"" + fakePW + " with spaces\"\n", ""},
+		{`msg="{\"password\": \"ab\\\"` + fakePW + `\", \"x\": 1}"`, `\"x\": 1`},
+		{`msg="{\"token\": \"` + fakePW + `\\\\\", \"x\": 1}"`, `\"x\": 1`},
+		{`{"cmd": "x --admin-password \"ab\\\"` + fakePW + `\" --y"}`, "--y"},
+		{`{"cmd": "export DB_PASSWORD=\"ab\\\"` + fakePW + `\""}`, "export DB_PASSWORD="},
+	} {
+		got := string(redactSensitive([]byte(c.in)))
+		if strings.Contains(got, fakePW) || strings.Contains(got, "tail of the value") || !strings.Contains(got, c.keep) {
+			t.Errorf("in  %q\ngot %q", c.in, got)
+		}
+	}
+	// The end of one string and the start of the next stays a boundary.
+	for _, in := range []string{`["VAULT_TOKEN=","HOME=/root"]`, `[\"VAULT_TOKEN=\",\"HOME=/root\"]`} {
+		if got := string(redactSensitive([]byte(in))); got != in {
+			t.Errorf("boundary changed: %q -> %q", in, got)
+		}
+	}
+}
+
 func TestRedactSensitive_SiblingForms(t *testing.T) {
 	for _, in := range []string{
 		"weka cluster container join-secret 3 " + fakePW,
