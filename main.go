@@ -270,6 +270,13 @@ const bareValue = `(?:[^\s"',;&\\)}\]]|[)}\]]+[^\s"',;&\\)}\]])(?:[^\s"',;&)}\]]
 
 // nonSecretAssignmentNames are names that end in a credential word but whose
 // value is known not to be a secret (WEKA's token-timeout event).
+// Add entries here only when the value is provably non-secret.
+//
+// Known over-redaction cases (accepted trade-offs; to fix in a future PR):
+//   - "Speculative Store Bypass: pass" — the bare "pass" rule redacts the CPU
+//     mitigation status line from /proc/cpuinfo and kernel security output.
+//   - "max_tokens=4096" — redacted by the "token" pattern; appears in LLM/API
+//     config that may show up in operator or application logs.
 var nonSecretAssignmentNames = map[string]bool{"max_mount_token": true}
 
 // cliPasswordPositions lists weka CLI commands that take a password, join
@@ -3989,6 +3996,9 @@ func runExitCleanups() {
 
 // exitProcess runs exitCleanups and exits. Used instead of os.Exit on paths
 // that can run after a cleanup was registered (the trace_extractor copy).
+// Invariant: bare os.Exit calls elsewhere in this file are only on paths that
+// execute before any cleanup is registered — early flag parsing, subcommand
+// dispatch, and argument validation — so they cannot skip a pending cleanup.
 func exitProcess(code int) {
 	runExitCleanups()
 	os.Exit(code)
