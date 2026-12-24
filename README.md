@@ -225,7 +225,11 @@ weka-log-collector --upload-file weka-logs-2026-04-20.tar.gz
 
 **Vendor/driver logs** — `/var/log/mlnx/*.log*`, Weka kernel driver build logs
 
-Every host directory includes a `collection_manifest.json` with counts of commands run, files collected, and any failures.
+Every host directory includes a `collection_manifest.json` with counts of commands run, files collected, and any failures. See [Exit codes and gaps in a bundle](#exit-codes-and-gaps-in-a-bundle) for the fields that say what is missing.
+
+WEKA commands need a login (`weka user login`, as root if you use `sudo`). The tool asks for it once, with `weka status`. Without a login, or if WEKA is down on the host, it runs only what works without the cluster (the version commands, cfgdump and the `weka local` commands of the default profile), says so, and collects everything else as usual.
+
+The journal is collected for the time window. If it starts later than the window, or has no entries for it, the run prints a warning with the time of its oldest entry.
 
 > Commands that are expected to fail on some distros or node types (e.g. `chronyc` on systems using ntpd, `ofed_info` on nodes without OFED) are automatically excluded from the failure count so the manifest accurately reflects real problems.
 
@@ -245,6 +249,8 @@ Use `--container-id` to scope to specific nodes, `--clients` to include client n
 > **Note:** `--clients` and `--clients-only` can significantly increase collection size — each client host adds roughly the same log volume as a backend. Only use it when investigating a client-side issue (e.g. Kubernetes/CSI clients, NFS/SMB clients). For most support cases, leave it off.
 
 > **Failed hosts:** every discovered host is listed in the bundle. A host that could not be deployed to or collected from gets `hosts/<host>/COLLECTION_FAILED.txt` and an entry in `failed_hosts` / `failed_reasons` in `cluster_summary.json`. The run exits non-zero (1) when no host could be collected; a partial run still exits 0, so check the summary. A host that does not answer any more during its run is given up after about 2 minutes. An archive that arrives cut off or damaged also counts as a failed host: what can be read of it is merged, `COLLECTION_FAILED.txt` names the file in which it ends, and the run keeps the archive and exits 1.
+
+> **Hosts that are DOWN:** a host without a container that is UP is not contacted. It is named in a warning, at the end of the run and in `skipped_down_hosts` in `cluster_summary.json`. To collect one anyway, use `--host <ip>`.
 
 > **Stopping a run:** Ctrl+C, SIGTERM, a closed terminal or lost SSH session (unless started with `nohup`), and an output that nobody reads any more (for example after `| head`) stop the run. It stops its commands, stops the collector on every host it was copied to, and removes the copied binaries, all temporary files and the unfinished bundle. Then it exits 1. This can take up to a minute; a second Ctrl+C does not cut it short. Hosts that could not be cleaned up are named. Without `--upload`, a node also stops by itself when the connection to the collecting host is gone, for example because that process was killed.
 
@@ -282,6 +288,8 @@ Both current binaries are built from the WEKA source tree (`scripts/tracing/trac
 
 - `--start-time` is **required** — traces have no safe default window.
 - Time window (`--end-time` minus `--start-time`) must be **≤ 1 hour** (one minute of slack, so `--start-time -1h` works). If the window is larger, or if `--start-time` is omitted, trace collection is skipped with a `[WARN]`, recorded as `"status": "skipped"` in the manifest and summary; the rest of log collection continues normally.
+
+- The trace status is `ok`, `no_shards`, `failed`, `timeout`, `skipped` or `partial`. `partial` means that traces were collected but do not cover the window: either there is no trace data for it, or none from before its start, so its beginning may be missing. The reason is printed and in the manifest.
 
 ### Filter expressions
 
@@ -468,6 +476,8 @@ The tool automatically discovers Weka namespaces by querying the `wekacluster` C
 
 A `collection_manifest.json` at the bundle root records the total commands run, failed commands, and timestamps.
 
+With `--upload`, the bundle is copied into a pod and uploaded from there. The run waits until the pod says that the upload is done; a kubectl call that fails in between is tried again. The copy is removed from the pod at the end, also after Ctrl+C or an error. If that fails, the run prints the path in the pod.
+
 ### Bundle output
 
 The k8s bundle is structured as:
@@ -607,6 +617,43 @@ This also installs the completion script to `/etc/bash_completion.d/weka-log-col
 ## Extra commands
 
 Place custom shell commands in `/opt/weka/weka-log-collector/extra-commands` (one per line, `#` for comments) and pass `--extra-commands` to include their output in the archive. Commands already collected by the default profile are skipped automatically.
+
+---
+
+## Exit codes and gaps in a bundle
+
+| Code | When | Bundle |
+|---|---|---|
+| 0 | The bundle is complete, and uploaded if that was asked for | Kept. Removed after an upload, except by `k8s` |
+| 0 | Some hosts failed or are DOWN, some commands or traces failed, or there is no WEKA login | Kept. Read the end of the output or the fields below |
+| 1 | Bad arguments, another run is active, or the bundle cannot be created | None |
+| 1 | The run was stopped (Ctrl+C, SIGTERM, lost terminal) | Removed if it was unfinished |
+| 1 | A write failed: `Bundle INCOMPLETE` | Kept, but ends early, and not uploaded |
+| 1 | Host archives could not be merged completely | Kept, and so are these archives. Their paths are printed |
+| 1 | No host could be collected | Kept, with the cluster-wide output and the reasons |
+| 1 | The hosts of the cluster could not be listed, so only this host was collected | Kept |
+| 1 | The upload failed (in a cluster run: on every host) | Kept |
+| 2 | Unknown flag or a flag value that cannot be read | None |
+
+Fields that say what is missing. A field that does not apply is left out.
+
+| Field in `collection_manifest.json` | Meaning |
+|---|---|
+| `weka_down`, `weka_no_auth` | `weka status` failed, or needs a login |
+| `not_root` | The run was not started as root, so some files may be missing without an error |
+| `skipped_commands` | Number of WEKA commands of this host that were not run because of that |
+| `cluster_commands` | `--local`: `total`, `failed` and `skipped` cluster-wide commands, and the `skip_reason` |
+| `cluster_fallback_reason` | Why a cluster run has only this host |
+| `journal_oldest` | Time of the oldest entry of the system journal |
+| `traces.status`, `traces.reason` | See [Trace collection](#trace-collection) |
+| `traces.shards_in_window` | Trace files that were started in the window. The newest ones from before it are collected too |
+
+| Field in `cluster_summary.json` | Meaning |
+|---|---|
+| `failed_hosts`, `failed_reasons` | Hosts that could not be collected |
+| `skipped_down_hosts` | Hosts that were not contacted, because none of their containers is UP |
+| `host_status` | Per host: `weka_down`, `weka_no_auth`, `not_root`, `failed_commands`, `skipped_commands`, `failed_files` |
+| `cluster_commands` | As above |
 
 ---
 

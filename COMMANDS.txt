@@ -3,6 +3,10 @@ Generated manually for review. Check main.go for authoritative list.
 Profile values: default, perf, nfs, s3, smbw, all
 "all" collects every profile below.
 
+"weka status" is asked once at the start of a run on a host. Without a WEKA
+login, or if WEKA is down, the only other WEKA commands are weka version,
+weka version current, cfgdump and the node-local ones of the default profile.
+
 ================================================================================
 SYSTEM COMMANDS  (every profile, per-node, OS-level — no weka CLI)
 ================================================================================
@@ -140,6 +144,7 @@ weka events --severity warning --start-time -<N>h --num-results 100000
 WEKA CLI COMMANDS — DEFAULT PROFILE (per-node, node-local)
 ================================================================================
 weka local ps -v
+weka local ps -v -J                                           (names of the containers)
 weka local status -v
 
 --- PER-CONTAINER (dynamic, for each discovered container: drives0, compute0, etc.) ---
@@ -259,6 +264,7 @@ LOG FILES (time-window filtered where rotated)
   (ganesha*: profile nfs, s3* and envoy*: profile s3, smbw*: profile smbw, others: every profile)
 /var/log/mlnx/*.log*, WEKA driver build logs
 journalctl, journalctl -u weka-agent (time-windowed to collection --start-time)
+journalctl --system -o short-unix | head -n 1 (time of the oldest entry, in the manifest)
 
 A .gz is unpacked in memory, redacted and stored without the suffix
 (as .unpacked if a file with that name exists too). xz, zstd and bzip2 files
