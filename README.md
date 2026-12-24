@@ -219,6 +219,8 @@ weka-log-collector --upload-file weka-logs-2026-04-20.tar.gz
 
 **System log files** — `/var/log/messages*`, `secure*`, `cron*`, `syslog*`, `kern.log*`, `audit/audit.log*`, `cloud-init*`, `dnf/yum.log*` — active files always; rotated variants kept only when their mtime falls inside the time window
 
+> **Compressed logs:** a `.gz` is unpacked in memory, so that its text can be redacted, and stored without the `.gz` suffix (as `.unpacked` if a file with that name exists too). Of a damaged one the readable part is kept, and of a very large one the first 512 MB. Logs compressed with xz, zstd or bzip2 are **not collected**, because the tool cannot unpack and redact them; copy them by hand if you need them. Each case is a warning in the run and an entry in `collection_manifest.json`.
+
 **Weka container logs** — full `/opt/weka/logs/` tree: syslog, output, events, shelld, trace-server, nginx, supervisord, pacemaker, corosync, pcsd, wtracer — all containers; rotated variants windowed by mtime
 
 **Vendor/driver logs** — `/var/log/mlnx/*.log*`, Weka kernel driver build logs
@@ -559,7 +561,7 @@ weka-log-collector --upload-file /opt/weka/weka-log-collector/bundles/mycluster-
 3. The uploader daemon detects the symlink via inotify and uploads to `api.home.weka.io`
 4. Symlink is cleaned up on success
 
-> If the cluster uses **Local Weka Home (LWH)**, the tool will warn that LWH → Cloud Weka Home forwarding may not be configured.
+> The `Target:` line shows where the archive goes. If the cluster uses **Local Weka Home (LWH)**, it is uploaded there; the tool does not check whether that LWH forwards to Cloud Weka Home.
 
 ### Distributed upload (`--upload` in cluster mode)
 
@@ -616,7 +618,7 @@ Every run writes a debug log to `/opt/weka/weka-log-collector/logs/weka-log-coll
 Debug log: /opt/weka/weka-log-collector/logs/weka-log-collector-2026-04-20T11-05-00.log
 ```
 
-The log always includes verbose output (commands run, files collected/skipped, warnings, errors) regardless of the `--verbose` flag — useful for diagnosing issues after the fact without re-running.
+The log always includes verbose output (commands run, files collected/skipped, warnings, errors) regardless of the `--verbose` flag — useful for diagnosing issues after the fact without re-running. Messages are redacted like the bundle.
 
 ---
 
@@ -628,20 +630,24 @@ Before writing, the tool checks:
 
 Use `--output` to write to a different filesystem if space is tight.
 
+If the disk that holds `/opt/weka` is at the free-space limit of WEKA's trace retention, WEKA deletes its oldest traces to make room for what this tool writes there; point both `--output` and `TMPDIR` (temporary files, `/tmp` by default) to another disk to avoid that.
+
 ---
 
 ## Privacy & security
 
-This tool is designed to collect diagnostic data only — no credentials or secret values are ever included in the bundle.
+This tool is designed to collect diagnostic data only. Credentials are not collected on purpose, and those that appear in command output or logs are replaced by the rules below. The rules work on names and patterns, so they cannot guarantee that no secret is left.
 
 **What is deliberately excluded:**
 - Kubernetes Secret values — only names and types are collected (`NAME` + `TYPE` columns, no `.data`)
 - kubeconfig files
-- Environment variables from pods
-- Any files outside `/opt/weka/logs/` and `/opt/weka/data/`
 
-**Credential redaction (applied to every collected command output):**
-Any value whose key name contains a credential-like substring is automatically replaced with `[REDACTED]` before being written to the archive. This covers all weka CLI outputs (e.g. fields like `pcsPass`, `dbPass`, `join_secret`), system command outputs, k8s ConfigMaps, and extra-command outputs. Patterns matched: `password`, `passwd`, `pwd`, `pass` (catches camelCase like `pcsPass`, `dbPass`), `token`, `secret`, `api-key` / `api_key`, `auth`, `credential`, `private-key`, `access-key`, `signing-key`. JSON and YAML formatting is preserved exactly (only the value is replaced).
+**What is read outside `/opt/weka`:** system logs in `/var/log`, configuration files in `/etc` (e.g. `fstab`, `resolv.conf`, `sysctl.d`, with the `smbw` profile also `sssd.conf`), `/proc` including the command line of every process, and the last 1000 lines of root's shell history (`--no-shell-history` skips the history). In Kubernetes mode, pod descriptions and resource YAML include the environment variables of the pods.
+
+**Never redacted:** trace archives (`--collect-traces`) and other binary files such as `atop.stats`. They are stored as they are; an atop file holds process command lines.
+
+**Credential redaction (applied to command output, logs and the tool's own messages):**
+Any value whose key name contains a credential-like substring is automatically replaced with `[REDACTED]` before being written to the archive. This covers all weka CLI outputs (e.g. fields like `pcsPass`, `dbPass`, `join_secret`), system command outputs, k8s ConfigMaps, and extra-command outputs. Patterns matched: `password`, `passwd`, `pwd`, `pass` (catches camelCase like `pcsPass`, `dbPass`), `token`, `secret`, `api-key` / `api_key`, `auth`, `credential`, `private-key`, `access-key`, `signing-key`, and names ending in `master…key`, `wrapped…key` or `role-id`. Also replaced whatever their key name: private key blocks (`BEGIN … PRIVATE KEY`), logins in URLs (`http://user:password@host`), `Authorization` headers, credential command-line options, passwords given to the weka CLI as an argument, and password options of common tools (`sshpass -p`, `curl -u`, `ldapsearch -w`, `ipmitool -P`, `mysql -p`, …). Linux audit records (`EXECVE`, `PROCTITLE`, `USER_CMD`) are decoded, and their arguments replaced if the command line holds a credential. In JSON an array is replaced as a whole, and for passwords and keys a nested object too. In Kubernetes output the `value` that follows a credential-named `name` (a pod's environment variable) is replaced as well. JSON and YAML formatting is preserved exactly (only the value is replaced).
 
 **What IS in the bundle that you should be aware of:**
 - Pod logs and container logs — may contain hostnames, IP addresses, filesystem paths, and internal service URLs
@@ -650,6 +656,14 @@ Any value whose key name contains a credential-like substring is automatically r
 - Kubernetes node names, namespace names, and pod names
 
 **Recommendation:** Review the bundle before sharing externally, especially if the cluster handles regulated data. The bundle can be inspected with `tar -tzf <bundle>.tar.gz` and individual files extracted for review.
+
+### File permissions
+
+Bundles, debug logs, anonymization keys and the temporary copy for an upload are created with mode `0600`. An output file that already exists is replaced.
+
+- With `sudo`, the files belong to the user who ran it, so you can copy the bundle as yourself. In a root shell (`sudo su -`, root login) they belong to root; the tool then prints the `chown` command for the bundle.
+- A run as root also sets bundles and debug logs of earlier runs in `/opt/weka/weka-log-collector/bundles/` and `logs/` to `0600`, without changing their owner.
+- With `--output - > file` the shell creates the file, so its mode follows your `umask`: run `umask 077` first. An `--output` that is a device or a pipe is not changed, and the target of a symlink keeps its owner.
 
 ### Anonymization (`--anonymize`)
 
