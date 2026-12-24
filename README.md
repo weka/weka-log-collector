@@ -252,7 +252,7 @@ Use `--container-id` to scope to specific nodes, `--clients` to include client n
 
 > **Hosts that are DOWN:** a host without a container that is UP is not contacted. It is named in a warning, at the end of the run and in `skipped_down_hosts` in `cluster_summary.json`. To collect one anyway, use `--host <ip>`.
 
-> **Stopping a run:** Ctrl+C, SIGTERM, a closed terminal or lost SSH session (unless started with `nohup`), and an output that nobody reads any more (for example after `| head`) stop the run. It stops its commands, stops the collector on every host it was copied to, and removes the copied binaries, all temporary files and the unfinished bundle. Then it exits 1. This can take up to a minute; a second Ctrl+C does not cut it short. Hosts that could not be cleaned up are named. Without `--upload`, a node also stops by itself when the connection to the collecting host is gone, for example because that process was killed.
+> **Stopping a run:** Ctrl+C, SIGTERM, a closed terminal or lost SSH session (unless started with `nohup`), and an output that nobody reads any more (for example after `2>&1 | head`) stop the run. It stops its commands, stops the collector on every host it was copied to, and removes the copied binaries, all temporary files and the unfinished bundle. Then it exits 1. This can take up to a minute; a second Ctrl+C does not cut it short. Hosts that could not be cleaned up are named. Without `--upload`, a node also stops by itself when the connection to the collecting host is gone, for example because that process was killed. With `--output - --compression xz` a run whose bundle nobody reads goes on and says `Bundle INCOMPLETE` at its end. `kill -9` of the collecting process leaves no time to clean up: `/opt/weka/weka-log-collector/*-<pid>` and `/tmp/wlc-deploy-<pid>-*` can stay on the hosts, and `/tmp/wlc-host-*` on the collecting host.
 
 ### Large clusters (50+ nodes)
 
@@ -260,7 +260,7 @@ The default settings are tuned for small-to-medium clusters. For large clusters:
 
 - **Always use `--start-time`** — without a time window, log collection per node can be very large. A 2–4 hour window is recommended for incident collection.
 - **Set `--output` to a filesystem with enough space** — the default `/opt/weka/weka-log-collector/bundles/` may be limited. A 180-node cluster with a 2-hour window typically produces 5–15 GB.
-- **Increase `--cmd-timeout`** — on busy large clusters, commands like `weka events` can take longer than the default 120s.
+- **Increase `--cmd-timeout`** — on busy large clusters, commands like `weka events` can take longer than the default 120s. It applies on every host too, and the time limit for the whole run of a host grows with it.
 
 ```bash
 # Recommended for large clusters (100+ nodes)
@@ -289,7 +289,7 @@ Both current binaries are built from the WEKA source tree (`scripts/tracing/trac
 - `--start-time` is **required** — traces have no safe default window.
 - Time window (`--end-time` minus `--start-time`) must be **≤ 1 hour** (one minute of slack, so `--start-time -1h` works). If the window is larger, or if `--start-time` is omitted, trace collection is skipped with a `[WARN]`, recorded as `"status": "skipped"` in the manifest and summary; the rest of log collection continues normally.
 
-- The trace status is `ok`, `no_shards`, `failed`, `timeout`, `skipped` or `partial`. `partial` means that traces were collected but do not cover the window: either there is no trace data for it, or none from before its start, so its beginning may be missing. The reason is printed and in the manifest.
+- The trace status is `ok`, `no_shards`, `failed`, `timeout`, `skipped` or `partial`. `partial` means that traces were collected, but that there is no trace data for the window, or none from before its start, so its beginning may be missing. The reason is printed and in the manifest. `ok` does not prove that the whole window is covered: gaps in the middle, at the end or of a single process are not detected.
 
 ### Filter expressions
 
@@ -630,6 +630,7 @@ Place custom shell commands in `/opt/weka/weka-log-collector/extra-commands` (on
 | 1 | The run was stopped (Ctrl+C, SIGTERM, lost terminal) | Removed if it was unfinished |
 | 1 | A write failed: `Bundle INCOMPLETE` | Kept, but ends early, and not uploaded |
 | 1 | Host archives could not be merged completely | Kept, and so are these archives. Their paths are printed |
+| 1 | The file with the `--anonymize` mapping could not be written | Kept, but its placeholders cannot be decoded |
 | 1 | No host could be collected | Kept, with the cluster-wide output and the reasons |
 | 1 | The hosts of the cluster could not be listed, so only this host was collected | Kept |
 | 1 | The upload failed (in a cluster run: on every host) | Kept |
@@ -680,7 +681,7 @@ Use `--output` to write to a different filesystem if space is tight.
 
 If a write to the bundle fails during the run, for example because the disk is full, the run says `Bundle INCOMPLETE` with the reason, does not upload the bundle and exits 1. The bundle ends early but stays on disk, because what it holds can still be unpacked. Only a node of a cluster run with `--upload` removes its own.
 
-In a cluster run the archive of each host waits in `TMPDIR` until it is merged, and is deleted only when all of it is in the bundle. If there is no room for one, or a write fails, the archives that are left stay there, the run prints their paths and exits 1. Each of them is a bundle of one host that can be used on its own; with `--anonymize` they are not anonymized yet.
+In a cluster run the archive of each host waits in `TMPDIR` until it is merged, and is deleted only when all of it is in the bundle. If there is no room for one, or a write fails, the archives that are left stay there, the run prints their paths and exits 1. Each of them is a bundle of one host that can be used on its own; with `--anonymize` they are not anonymized yet. With `--compression xz` they can only be deleted at the end, so there must be room for all of them and the bundle at once; if there is not, the run says so and uses gzip.
 
 If the disk that holds `/opt/weka` is at the free-space limit of WEKA's trace retention, WEKA deletes its oldest traces to make room for what this tool writes there; point both `--output` and `TMPDIR` (temporary files, `/tmp` by default) to another disk to avoid that.
 

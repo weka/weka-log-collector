@@ -439,6 +439,7 @@ func TestTracesForTheWindow(t *testing.T) {
 		{"nothing from before", 3, 0, inside, "partial", "beginning"},
 		{"old shard only", 0, 1, before, "partial", before.UTC().Format(time.RFC3339)},
 		{"one long shard, still written", 0, 1, inside, "ok", ""},
+		{"last shard has the time of its start", 0, 1, now.Add(-40 * time.Minute), "ok", ""},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -500,6 +501,7 @@ func TestJournalOldestEntry(t *testing.T) {
 		{"starts too late", "text", line, 8 * time.Hour, "journal starts at", utc},
 		{"nothing in the window", "-- No entries --", line, 5 * time.Minute, "no entries", utc},
 		{"no journal", "-- No entries --", "", 8 * time.Hour, "no journal", ""},
+		{"oldest entry not known", "text", "", 8 * time.Hour, "", ""},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			dir := stubPath(t, map[string]string{"journalctl": `case "$*" in
@@ -1309,6 +1311,9 @@ func TestRemoteFailure(t *testing.T) {
 			t.Errorf("%q: got %v", stderr, err)
 		}
 	}
+	if err := remoteFailure(255, ""); err.Error() != "ssh connection lost" {
+		t.Errorf("got %v", err)
+	}
 	if err := remoteFailure(2, "a\nlast line\n"); err.Error() != "remote run failed (exit 2): last line" {
 		t.Errorf("got %v", err)
 	}
@@ -1796,12 +1801,12 @@ func TestRemoteRunTimeout(t *testing.T) {
 	// The two remote paths build their commands with the right limit.
 	traceTimeout = 15 * time.Minute
 	from, to := time.Unix(1764320400, 0), time.Unix(1764322200, 0)
-	limit, cmd := collectRemoteCommand("h", "/opt/x/wlc", "default", from, to, nil, base)
-	if want := base + 30*time.Minute; limit != want || !strings.Contains(cmd, fmt.Sprintf("timeout -k 60 %d ", int(want.Seconds()))) || !strings.Contains(cmd, "'--output' '-'") {
+	limit, cmd := collectRemoteCommand("h", "/opt/x/wlc", "default", from, to, nil, time.Minute)
+	if want := 5*time.Minute + 2*wekaStatusTimeout + 30*time.Minute; limit != want || !strings.Contains(cmd, fmt.Sprintf("timeout -k 60 %d ", int(want.Seconds()))) || !strings.Contains(cmd, "'--output' '-'") || !strings.Contains(cmd, "'--cmd-timeout' '1m0s'") {
 		t.Errorf("collectRemoteCommand: limit %s, command %q", limit, cmd)
 	}
-	limit, cmd = uploadRemoteCommand("h", "/opt/x/wlc", "default", from, to, nil, 7, "gzip", base)
-	if want := base + 15*time.Minute + traceUploadAllowance; limit != want || !strings.Contains(cmd, fmt.Sprintf("timeout -k 60 %d ", int(want.Seconds()))) || !strings.Contains(cmd, "--upload") {
+	limit, cmd = uploadRemoteCommand("h", "/opt/x/wlc", "default", from, to, nil, 7, "gzip", time.Minute)
+	if want := 10*time.Minute + 2*wekaStatusTimeout + 15*time.Minute + traceUploadAllowance; limit != want || !strings.Contains(cmd, fmt.Sprintf("timeout -k 60 %d ", int(want.Seconds()))) || !strings.Contains(cmd, "--upload") || !strings.Contains(cmd, "'--cmd-timeout' '1m0s'") {
 		t.Errorf("uploadRemoteCommand: limit %s, command %q", limit, cmd)
 	}
 	// The limit runs as root, like the collector.
@@ -1872,7 +1877,7 @@ func runClusterWideWithFakeKubectl(t *testing.T, script string, pods []string) (
 
 	var buf bytes.Buffer
 	tw := tar.NewWriter(&buf)
-	runK8sClusterWideCommands(tw, &kubectlRunner{timeout: 300 * time.Millisecond}, "root", "ns", pods, &k8sManifest{})
+	runK8sClusterWideCommands(tw, &kubectlRunner{timeout: 2 * time.Second}, "root", "ns", pods, &k8sManifest{})
 	tw.Close()
 	files := map[string]bool{}
 	tr := tar.NewReader(&buf)
@@ -3431,6 +3436,7 @@ func stubPath(t *testing.T, scripts map[string]string) string {
 	}
 	t.Setenv("PATH", dir)
 	wekaStatus = sync.OnceValues(runWekaStatus) // another weka, another answer
+	wekaSkipReason = sync.OnceValue(findWekaSkipReason)
 	return dir
 }
 
@@ -3723,7 +3729,7 @@ func TestCutBundleIsReported(t *testing.T) {
 				return err
 			},
 			"k8s": func(out string) error {
-				if code := runK8sMode([]string{"--output", out, "--cmd-timeout", "5s", "--compression", format}); code != 0 {
+				if code := runK8sMode([]string{"--upload", "--output", out, "--cmd-timeout", "5s", "--compression", format}); code != 0 {
 					return syscall.EFBIG
 				}
 				return nil
@@ -3738,13 +3744,22 @@ func TestCutBundleIsReported(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), "ile too large") {
 				t.Errorf("%s %s: got error %v", format, mode, err)
 			}
-			if !strings.Contains(console, "Bundle INCOMPLETE: ") || !strings.Contains(console, "ile too large") || strings.Contains(console, "ollection complete") {
+			if !strings.Contains(console, "Bundle INCOMPLETE: ") || !strings.Contains(console, "ile too large") || strings.Contains(console, "ollection complete") || strings.Contains(console, "Uploading to") {
 				t.Errorf("%s %s: wrong final message:\n%s", format, mode, console)
 			}
 			if fi, err := os.Stat(out); err != nil || fi.Size() == 0 {
 				t.Errorf("%s %s: the cut bundle is gone or empty: %v", format, mode, err)
 			}
 		}
+	}
+
+	// A cut anonymization mapping is removed.
+	key := filepath.Join(t.TempDir(), "key")
+	unlimit := limitFileSize(t, 10)
+	err := newAnonymizer(true).writeKey(key)
+	unlimit()
+	if err == nil || exists(key)() {
+		t.Errorf("cut mapping: error %v, still there: %v", err, exists(key)())
 	}
 }
 
@@ -3989,6 +4004,55 @@ func TestMergeCutHostArchive(t *testing.T) {
 	}
 }
 
+// The tar of a host archive can be read to its end although data is damaged.
+// Only the checksum tells, so that is no merged host either.
+func TestMergeDamagedHostArchive(t *testing.T) {
+	stubPath(t, nil)
+	out := filepath.Join(t.TempDir(), "bundle")
+	results, _ := tempHostArchives(t, 200000, "node-a", "node-b")
+	data, _ := os.ReadFile(results[1].TempFile)
+	data[len(data)/2] ^= 1 // random data is stored as it is
+	_ = os.WriteFile(results[1].TempFile, data, 0600)
+	// Text after the archive, for example from the remote shell, is no damage.
+	data, _ = os.ReadFile(results[0].TempFile)
+	_ = os.WriteFile(results[0].TempFile, append(data, "logout\n"...), 0600)
+	var n int
+	var err error
+	console, _ := captureOutput(t, func() { n, err = mergeHosts(out, results, "gzip") })
+	if n != 1 || err == nil {
+		t.Errorf("merged %d hosts, error %v", n, err)
+	}
+	checkKept(t, results, console, "node-b")
+	entries, readErr := bundleEntries(t, out)
+	if note := entries["hosts/node-b/COLLECTION_FAILED.txt"]; readErr != nil || !strings.Contains(note, "damaged") {
+		t.Errorf("%v, note: %q", readErr, note)
+	}
+}
+
+// xz needs room for all host archives at once. If that is missing, gzip is
+// used, which needs it for one host at a time.
+func TestMergeXzWithoutSpace(t *testing.T) {
+	stubPath(t, map[string]string{"xz": "exit 1\n"})
+	out := filepath.Join(t.TempDir(), "bundle")
+	results, _ := tempHostArchives(t, 1000, "node-a", "node-b")
+	di, err := checkDiskSpace(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(results[1].TempFile, int64(di.AvailMB+1024)<<20); err != nil {
+		t.Skip("no sparse files here:", err)
+	}
+	var n int
+	console, _ := captureOutput(t, func() { n, _ = mergeHosts(out, results, "xz") })
+	if n != 1 || !strings.Contains(console, "Using gzip") {
+		t.Errorf("merged %d hosts:\n%s", n, console)
+	}
+	checkKept(t, results, console, "node-b")
+	if _, err := bundleEntries(t, out); err != nil {
+		t.Error(err)
+	}
+}
+
 // Too little space for temporary files is named as the reason: before the
 // traces are collected, and when a host could not be collected.
 func TestLowTempSpaceIsNamed(t *testing.T) {
@@ -4026,9 +4090,12 @@ func TestLowTempSpaceIsNamed(t *testing.T) {
 // ── stopping a run ───────────────────────────────────────────────────────────
 
 // TestMain turns the test binary into the program itself for the tests that
-// need a whole run (see startRun).
+// need a whole run (see startRun). WLC_TEST_MAIN is a folder for that run, which
+// must not touch the lock and the files of a real one.
 func TestMain(m *testing.M) {
-	if os.Getenv("WLC_TEST_MAIN") != "" {
+	if dir := os.Getenv("WLC_TEST_MAIN"); dir != "" {
+		wlcRunLock, wlcBaseDir = filepath.Join(dir, "lock"), filepath.Join(dir, "base")
+		wlcBundlesDir, wlcLogsDir = filepath.Join(wlcBaseDir, "bundles"), filepath.Join(wlcBaseDir, "logs")
 		main()
 		os.Exit(0)
 	}
@@ -4039,7 +4106,7 @@ func TestMain(m *testing.M) {
 func startRun(t *testing.T, args ...string) (cmd *exec.Cmd, out *bytes.Buffer) {
 	t.Helper()
 	cmd, out = exec.Command(os.Args[0], args...), &bytes.Buffer{}
-	cmd.Env = append(os.Environ(), "WLC_TEST_MAIN=1")
+	cmd.Env = append(os.Environ(), "WLC_TEST_MAIN="+t.TempDir())
 	cmd.Stderr = out
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
@@ -4067,6 +4134,11 @@ func sleeper(file string) string {
 // process that was just killed gets a moment to disappear; the rest is killed.
 func runningPIDs(t *testing.T, file string) (running []int) {
 	t.Helper()
+	alive := func(pid int) bool {
+		// In a container without an init nobody removes the zombies.
+		stat, _ := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+		return syscall.Kill(pid, 0) == nil && !bytes.Contains(stat, []byte(") Z "))
+	}
 	b, _ := os.ReadFile(file)
 	end := time.Now().Add(5 * time.Second)
 	for _, f := range strings.Fields(string(b)) {
@@ -4074,10 +4146,10 @@ func runningPIDs(t *testing.T, file string) (running []int) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for syscall.Kill(pid, 0) == nil && time.Now().Before(end) {
+		for alive(pid) && time.Now().Before(end) {
 			time.Sleep(20 * time.Millisecond)
 		}
-		if syscall.Kill(pid, 0) == nil {
+		if alive(pid) {
 			running = append(running, pid)
 			_ = syscall.Kill(pid, syscall.SIGKILL)
 		}
@@ -4095,7 +4167,7 @@ func TestCommandTimeLimit(t *testing.T) {
 	}()
 	select {
 	case res := <-done:
-		if res.Error != "timed out after 1s" {
+		if !strings.HasPrefix(res.Error, "timed out after 1s") { // the shell may add "Killed"
 			t.Errorf("got error %q", res.Error)
 		}
 	case <-time.After(30 * time.Second):
@@ -4104,6 +4176,24 @@ func TestCommandTimeLimit(t *testing.T) {
 	if left := runningPIDs(t, pids); len(left) > 0 {
 		t.Errorf("still running: %v", left)
 	}
+}
+
+// A command that has ended well counts as such, also if something it has
+// started in the background still holds its output.
+func TestCommandLeavesChild(t *testing.T) {
+	const script = "echo out; /bin/sleep 20 &"
+	t.Run("command", func(t *testing.T) {
+		t.Parallel()
+		if res, out := runCommand(CommandSpec{Name: "x", Cmd: script}, time.Minute); res.Error != "" || string(out) != "out\n" {
+			t.Errorf("error %q, output %q", res.Error, out)
+		}
+	})
+	t.Run("ssh", func(t *testing.T) {
+		t.Parallel()
+		if out, err := sshOutput("sh", "-c", script); err != nil || string(out) != "out\n" {
+			t.Errorf("error %v, output %q", err, out)
+		}
+	})
 }
 
 // No command survives the end of the run, also none that starts at that
@@ -4181,6 +4271,82 @@ func TestInterruptedRun(t *testing.T) {
 	}
 }
 
+// A run stops although nobody takes its output from the pipe, which is full.
+func TestInterruptedRunWithBlockedOutput(t *testing.T) {
+	dir := t.TempDir()
+	pids, bundle := filepath.Join(dir, "pids"), filepath.Join(dir, "b.tar.gz")
+	stubPath(t, map[string]string{"weka": hangingWeka(pids)})
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+	cmd := exec.Command(os.Args[0], "--local", "--node-only", "--output", bundle)
+	cmd.Env = append(os.Environ(), "WLC_TEST_MAIN="+dir)
+	cmd.Stderr = w
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the first weka command", exists(pids))
+	fd := int(w.Fd())
+	_ = syscall.SetNonblock(fd, true)
+	for _, n := range []int{4096, 1} {
+		for err = nil; err == nil; {
+			_, err = syscall.Write(fd, make([]byte, n))
+		}
+	}
+	_ = syscall.SetNonblock(fd, false)
+	_ = cmd.Process.Signal(syscall.SIGPIPE) // as if xz had died too
+	time.Sleep(100 * time.Millisecond)
+	_ = cmd.Process.Signal(os.Interrupt)
+	defer time.AfterFunc(time.Minute, func() { _ = cmd.Process.Kill() }).Stop()
+	checkStopped(t, cmd, &bytes.Buffer{}, pids, bundle, filepath.Join(dir, "lock"))
+}
+
+// Ctrl-C while the bundles are listed stops the weka command.
+func TestInterruptedListBundles(t *testing.T) {
+	pids := filepath.Join(t.TempDir(), "pids")
+	stubPath(t, map[string]string{"weka": hangingWeka(pids)})
+	cmd, out := startRun(t, "--list-bundles")
+	waitFor(t, "the weka command", exists(pids))
+	_ = cmd.Process.Signal(os.Interrupt)
+	checkStopped(t, cmd, out, pids)
+}
+
+// "--list-bundles | head" ends without a message.
+func TestListBundlesPipeClosed(t *testing.T) {
+	stubPath(t, nil)
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Close()
+	defer w.Close()
+	var out bytes.Buffer
+	cmd := exec.Command(os.Args[0], "--list-bundles")
+	cmd.Env = append(os.Environ(), "WLC_TEST_MAIN="+t.TempDir())
+	cmd.Stdout, cmd.Stderr = w, &out
+	if err := cmd.Run(); err == nil || out.Len() > 0 {
+		t.Errorf("error %v, output %q", err, out.String())
+	}
+}
+
+// A run that ends because of a wrong argument releases its lock.
+func TestWrongArgumentReleasesLock(t *testing.T) {
+	dir := t.TempDir()
+	stubPath(t, nil)
+	cmd := exec.Command(os.Args[0], "--local", "--profile", "bogus")
+	cmd.Env = append(os.Environ(), "WLC_TEST_MAIN="+dir)
+	out, _ := cmd.CombinedOutput()
+	if cmd.ProcessState.ExitCode() != 1 || !strings.Contains(string(out), "unknown profile") {
+		t.Errorf("%v: %s", cmd.ProcessState, out)
+	}
+	if exists(filepath.Join(dir, "lock"))() {
+		t.Error("the lock is still there")
+	}
+}
+
 // hangingWeka is a weka that notes its PID and hangs, except for "status".
 func hangingWeka(pids string) string {
 	return "[ \"$*\" = status ] && exit 0\nexec " + sleeper(pids) + "\n"
@@ -4218,7 +4384,7 @@ func TestOutputPipeClosed(t *testing.T) {
 			t.Fatal(err)
 		}
 		cmd := exec.Command(os.Args[0], "--local", "--node-only", "--cmd-timeout", "2s", "--output")
-		cmd.Env = append(os.Environ(), "WLC_TEST_MAIN=1")
+		cmd.Env = append(os.Environ(), "WLC_TEST_MAIN="+t.TempDir())
 		var out bytes.Buffer
 		if stream == "stdout" {
 			cmd.Args = append(cmd.Args, "-")
@@ -4270,7 +4436,7 @@ func TestStopOnStdinEOF(t *testing.T) {
 
 	cmd := exec.Command(os.Args[0], "--local", "--node-only", "--output", "-", "--stop-on-stdin-eof",
 		"--start-time", "-5m", "--collect-traces", "--trace-extractor-path", extractor)
-	cmd.Env = append(os.Environ(), "WLC_TEST_MAIN=1")
+	cmd.Env = append(os.Environ(), "WLC_TEST_MAIN="+t.TempDir())
 	var out bytes.Buffer
 	cmd.Stderr = &out
 	stdin, err := cmd.StdinPipe()
@@ -4316,7 +4482,7 @@ func TestInterruptedClusterRun(t *testing.T) {
 		stubPath(t, stubs)
 		t.Setenv("TMPDIR", dir)
 		cmd := exec.Command(os.Args[0], "--force", "--host", "h1", "--host", "h2", "--host", "h3", "--output", filepath.Join(dir, "b.tar.gz"))
-		cmd.Env = append(os.Environ(), "WLC_TEST_MAIN=1")
+		cmd.Env = append(os.Environ(), "WLC_TEST_MAIN="+t.TempDir())
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 		var out bytes.Buffer
 		cmd.Stderr = &out
@@ -4346,15 +4512,46 @@ func TestInterruptedClusterRun(t *testing.T) {
 				t.Errorf("slow=%s: cleanup failure of %s printed=%v:\n%s", slow, h, failed, out.String())
 			}
 		}
+		if !strings.Contains(out.String(), "Cleaning up 3 host(s)") {
+			t.Errorf("slow=%s: no word about the cleanup:\n%s", slow, out.String())
+		}
 		if s := out.String(); strings.Contains(s, "failed [") || strings.Contains(s, "collected") || strings.Contains(s, "Writing archive") {
 			t.Errorf("slow=%s: the run went on:\n%s", slow, s)
 		}
 	}
 }
 
+// A collector that was killed on its host leaves the extractor behind, so the
+// host is cleaned at once. A cleanup whose ssh is killed is tried again.
+func TestKilledCollectorIsCleanedUp(t *testing.T) {
+	defer func(v bool) { collectTraces = v }(collectTraces)
+	collectTraces = true
+	log := filepath.Join(t.TempDir(), "log")
+	stubPath(t, map[string]string{"ssh": `case "$*" in *pkill*) ;; *) exit 137;; esac
+[ -e ` + log + ` ] && echo again >> ` + log + ` && exit 0
+echo first > ` + log + `; kill -KILL $$
+`})
+	activeRemoteHosts.Store("192.0.2.1", "wlc")
+	defer activeRemoteHosts.Delete("192.0.2.1")
+	var err error
+	console, _ := captureOutput(t, func() { _, err = runOnNode("192.0.2.1", "wlc --local", time.Hour, nil) })
+	if err == nil || !strings.Contains(err.Error(), "killed on the remote host") || !strings.Contains(err.Error(), "/tmp/wlc-traces-*") {
+		t.Errorf("got %v", err)
+	}
+	if b, _ := os.ReadFile(log); string(b) != "first\nagain\n" || console != "" {
+		t.Errorf("cleanup: %q, output %q", b, console)
+	}
+	if _, active := activeRemoteHosts.Load("192.0.2.1"); active {
+		t.Error("the host still counts as active")
+	}
+}
+
 // The cleanup command stops the deployed collector, removes the copies and
 // says so if it could not stop it.
 func TestRemoteKillCommandRuns(t *testing.T) {
+	if _, err := exec.LookPath("pkill"); err != nil {
+		t.Skip("no pkill here")
+	}
 	saved := sshUserOverride
 	defer func() { sshUserOverride = saved }()
 	sshUserOverride = "root"
@@ -4384,6 +4581,12 @@ func TestRemoteKillCommandRuns(t *testing.T) {
 	out, err := exec.Command("sh", "-c", remoteKillCommand(bin)).CombinedOutput()
 	if err == nil || !strings.Contains(string(out), "still running") {
 		t.Errorf("a collector that does not stop is not reported: %v %q", err, out)
+	}
+	_ = os.WriteFile(staged, nil, 0600)
+	stubPath(t, map[string]string{"rm": "exec /bin/rm \"$@\"\n"})
+	out, err = exec.Command("sh", "-c", remoteKillCommand(bin)).CombinedOutput()
+	if err == nil || !strings.Contains(string(out), "no pkill") || exists(staged)() {
+		t.Errorf("a host without pkill: %v %q, file left: %v", err, out, exists(staged)())
 	}
 }
 
@@ -4426,6 +4629,22 @@ func TestKeptHostArchiveSurvivesExit(t *testing.T) {
 	runExitCleanups()
 	if exists(results[0].TempFile)() || !exists(results[1].TempFile)() {
 		t.Error("want only the archive of h2 kept")
+	}
+}
+
+// As root under sudo the kept archives belong to the user who ran sudo.
+func TestKeptHostArchive_SudoUser(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("needs root")
+	}
+	t.Setenv("SUDO_UID", "1234")
+	t.Setenv("SUDO_GID", "1235")
+	p := filepath.Join(t.TempDir(), "a")
+	_ = os.WriteFile(p, nil, 0600)
+	captureOutput(t, func() { reportKeptArchives([]HostResult{{Host: "h1", TempFile: p}}) })
+	fi, _ := os.Stat(p)
+	if st := fi.Sys().(*syscall.Stat_t); st.Uid != 1234 || st.Gid != 1235 {
+		t.Errorf("owner %d:%d", st.Uid, st.Gid)
 	}
 }
 
@@ -4614,15 +4833,118 @@ func TestRunWithWekaDown(t *testing.T) {
 			t.Errorf("%s missing", f)
 		}
 	}
-	if m := files["collection_manifest.json"]; !strings.Contains(m, `"weka_down": true`) || strings.Contains(m, "weka_no_auth") {
+	if m := files["collection_manifest.json"]; !strings.Contains(m, `"weka_down": true`) || !strings.Contains(m, `"cluster_commands"`) || strings.Contains(m, "weka_no_auth") {
 		t.Errorf("manifest: %s", m)
 	}
 	_, end, _ := strings.Cut(console, "Collection complete")
 	if code != 0 || !strings.Contains(end, "WEKA:     not available") {
 		t.Errorf("exit %d, end of the output: %s", code, end)
 	}
-	if got := clusterCalls(t, calls); len(got) != 1 {
-		t.Errorf("want one status call, got %q", got)
+	if got := clusterCalls(t, calls); len(got) != 2 {
+		t.Errorf("want two status calls, got %q", got)
+	}
+
+	// The same for the cluster-wide commands of a cluster run.
+	_ = os.Remove(calls)
+	stubPath(t, map[string]string{"weka": loginWeka(calls, `echo "no answer" >&2; exit 1`), "ssh": "exit 255\n"})
+	_, console = runToEnd(t, "--host", "h1", "--output", bundle)
+	files, _ = bundleEntries(t, bundle)
+	if got := clusterCalls(t, calls); len(got) != 2 || !strings.Contains(files["cluster_summary.json"], `"skip_reason": "WEKA not available on this host"`) {
+		t.Errorf("--host: calls %q, summary: %s", got, files["cluster_summary.json"])
+	}
+	if _, end, _ := strings.Cut(console, "Cluster collection complete"); !strings.Contains(end, "WEKA not available on this host") {
+		t.Errorf("--host: end of the output: %s", end)
+	}
+
+	// If only the first answer fails, they are run.
+	for _, mode := range [][]string{{"--host", "h1"}, {"--local", "--force"}} {
+		failed := filepath.Join(t.TempDir(), "failed")
+		stubPath(t, map[string]string{"weka": loginWeka(calls, "[ -e "+failed+" ] || { echo > "+failed+"; exit 1; }; echo ok"), "ssh": "exit 255\n"})
+		_, console = runToEnd(t, append(mode, "--output", bundle)...)
+		files, _ = bundleEntries(t, bundle)
+		if !strings.Contains(files["cluster/weka/weka_alerts.txt"], "ok") || strings.Contains(console, "not available") {
+			t.Errorf("%v: no cluster-wide data after one failed status call:\n%s", mode, console)
+		}
+	}
+}
+
+// A cut bundle gives exit 1 and is not uploaded. Only a node in upload mode
+// removes it.
+func TestCutBundleIsNotUploaded(t *testing.T) {
+	results, _ := tempHostArchives(t, 10, "h1")
+	stubPath(t, map[string]string{
+		"weka": `[ "$1" = cloud ] && echo "url: https://home.example.com" && echo "registration: registered"; echo ok` + "\n",
+		"xz":   "/bin/cat >/dev/null; exit 1\n",
+		"scp":  "",
+		"ssh":  `case "$*" in *pkill*) ;; *--local*) exec /bin/cat ` + results[0].TempFile + `;; *df*) echo "9999 /opt";; esac` + "\n",
+	})
+	for name, c := range map[string]struct {
+		args []string
+		kept bool
+	}{
+		"node upload":    {[]string{"--local", "--node-only", "--upload"}, false},
+		"local upload":   {[]string{"--local", "--upload"}, true},
+		"cluster":        {[]string{"--host", "h1"}, true},
+		"cluster upload": {[]string{"--host", "h1", "--upload"}, true},
+	} {
+		bundle := filepath.Join(t.TempDir(), "b.tar.xz")
+		code, console := runToEnd(t, append(c.args, "--force", "--compression", "xz", "--output", bundle)...)
+		if code != 1 || !strings.Contains(console, "Bundle INCOMPLETE: ") || strings.Contains(console, "pload failed") {
+			t.Errorf("%s: exit %d:\n%s", name, code, console)
+		}
+		if exists(bundle)() != c.kept {
+			t.Errorf("%s: kept: %v", name, !c.kept)
+		}
+	}
+}
+
+// A host is cleaned up if its session breaks, and also if a copy to it fails.
+// Until then the hub holds the stdin of the session open.
+func TestBrokenSessionIsCleanedUp(t *testing.T) {
+	log := filepath.Join(t.TempDir(), "log")
+	stubPath(t, map[string]string{
+		"weka": "exit 1\n",
+		"scp":  `case "$*" in *h2:*) exit 1;; esac` + "\n",
+		"ssh": `case "$*" in
+*pkill*) echo clean >> ` + log + `;;
+*--local*) exec 3<&0; (/bin/cat <&3; echo eof >> ` + log + `) >/dev/null 2>&1 & /bin/sleep 0.5; kill $!; exit 255;;
+*h2*"rm -f"*) echo removed >> ` + log + `;;
+*df*) echo "9999 /opt";;
+esac
+`})
+	_, console := runToEnd(t, "--force", "--host", "h1", "--host", "h2", "--output", filepath.Join(t.TempDir(), "b.tar.gz"))
+	if b, _ := os.ReadFile(log); string(b) != "removed\nclean\n" {
+		t.Errorf("got %q:\n%s", b, console)
+	}
+}
+
+// The default level: the best one takes several times as long for a few percent.
+func TestGzipLevel(t *testing.T) {
+	var b bytes.Buffer
+	_, finalize, _ := newCompressedWriter(&b, "gzip")
+	if err := finalize(); err != nil || b.Bytes()[8] != 0 { // 2 is the best level, 4 the fastest
+		t.Errorf("error %v, header % x", err, b.Bytes()[:10])
+	}
+}
+
+// If the list of the local containers cannot be read, the run says so.
+func TestLocalContainersNotReadable(t *testing.T) {
+	stubPath(t, map[string]string{"weka": "echo ok\n"})
+	if _, console := runToEnd(t, "--local", "--node-only", "--output", filepath.Join(t.TempDir(), "b.tar.gz")); strings.Count(console, "could not list the local containers") != 1 {
+		t.Error(console)
+	}
+}
+
+// Without its mapping an anonymized bundle cannot be decoded, so that is no
+// success.
+func TestAnonymizationKeyNotWritten(t *testing.T) {
+	stubPath(t, map[string]string{"weka": "echo ok\n", "kubectl": "[ \"$1\" = version ] && echo v1 && exit 0\nexit 1\n"})
+	dir := t.TempDir()
+	for _, mode := range [][]string{{"--local", "--node-only"}, {"k8s"}} {
+		code, console := runToEnd(t, append(mode, "--anonymize", "--anonymize-key", filepath.Join(dir, "missing", "key.json"), "--output", filepath.Join(dir, "b.tar.gz"))...)
+		if code != 1 || !strings.Contains(console, "[ERROR] Could not write anonymization mapping") {
+			t.Errorf("%v: exit %d:\n%s", mode, code, console)
+		}
 	}
 }
 
@@ -4795,9 +5117,29 @@ func TestDiscoveryFailureExitsNonZero(t *testing.T) {
 	}
 }
 
+// An empty list of containers is a failed discovery. If all hosts are DOWN,
+// there is just nothing to collect from.
+func TestDiscoveryWithoutHosts(t *testing.T) {
+	bundle := filepath.Join(t.TempDir(), "b.tar.gz")
+	stubPath(t, map[string]string{"weka": "[ \"$1\" = cluster ] || echo ok\n"})
+	code, console := runToEnd(t, "--output", bundle)
+	files, _ := bundleEntries(t, bundle)
+	if m := files["collection_manifest.json"]; code != 1 || !strings.Contains(m, `"cluster_fallback_reason": "weka cluster container listed no containers"`) {
+		t.Errorf("empty list: exit %d, manifest %q\n%s", code, m, console)
+	}
+	stubPath(t, map[string]string{"weka": strings.ReplaceAll(threeHosts, "0 UP", "0 DOWN")})
+	code, console = runToEnd(t, "--output", bundle)
+	if code != 1 || !strings.Contains(console, "no host to collect from") || strings.Contains(console, "Deploy") {
+		t.Errorf("all DOWN: exit %d\n%s", code, console)
+	}
+}
+
 // Hosts that are not tried because the first one cannot be reached count as
 // failed.
 func TestUploadWithoutSSHAccess(t *testing.T) {
+	if exists("/opt/weka")() {
+		t.Skip("this is a WEKA host: the bundle would really be uploaded")
+	}
 	stubPath(t, map[string]string{"weka": threeHosts, "ssh": "echo 'Permission denied' >&2\nexit 255\n"})
 	code, console := runToEnd(t, "--force", "--upload", "--host", "h1", "--host", "h2", "--output", filepath.Join(t.TempDir(), "b.tar.gz"))
 	// The upload of this host fails too: it is no WEKA host.
