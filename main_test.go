@@ -2156,3 +2156,19 @@ func TestClusterContainerResourcesNotRun(t *testing.T) {
 		}
 	}
 }
+
+// After a node upload only the debug logs are removed: bundles kept from
+// earlier runs stay, and a non-root ssh user needs sudo for the rm.
+func TestRemoteUploadCleanupCommand(t *testing.T) {
+	saved := sshUserOverride
+	defer func() { sshUserOverride = saved }()
+	for user, want := range map[string]string{
+		"root":   "rm -f " + wlcBaseDir + "/logs/*.log",
+		"ubuntu": `sudo sh -c "rm -f ` + wlcBaseDir + `/logs/*.log"`,
+	} {
+		sshUserOverride = user
+		if got := remoteUploadCleanupCommand(); got != want {
+			t.Errorf("%s: got %q, want %q", user, got, want)
+		}
+	}
+}

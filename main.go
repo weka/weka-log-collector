@@ -4235,6 +4235,16 @@ func maybeRemoteSudo(cmd string) string {
 	return cmd
 }
 
+// maybeRemoteSudoShell is maybeRemoteSudo for a cmd with globs in wlcBaseDir:
+// a root shell expands them, because the SSH user may not be able to read it.
+// cmd must not contain double quotes.
+func maybeRemoteSudoShell(cmd string) string {
+	if remoteNeedsSudo() {
+		return `sudo sh -c "` + cmd + `"`
+	}
+	return cmd
+}
+
 // bundledTraceExtractorNames returns the trace_extractor file names to look for
 // next to the wlc binary, most specific first. The repo ships
 // trace_extractor-amd64 and trace_extractor-arm64 (Linux). The plain
@@ -4813,13 +4823,7 @@ func remoteKillCommand(remoteBin string) string {
 		files += " " + te
 		kill += "; " + maybeRemoteSudo("pkill -f '"+te+"( |$)'") + " 2>/dev/null"
 	}
-	// The [x]name globs must be expanded by a shell that can read wlcBaseDir,
-	// so with sudo the rm runs in a root shell.
-	rm := "rm -f " + files
-	if remoteNeedsSudo() {
-		rm = `sudo sh -c "` + rm + `"`
-	}
-	return kill + "; " + rm + "; true"
+	return kill + "; " + maybeRemoteSudoShell("rm -f "+files) + "; true"
 }
 
 // tracesEnabledForHost reports whether the remote run on host should collect
@@ -8510,11 +8514,15 @@ func uploadFromHost(host, displayName, selfPath, profile string, from, to time.T
 		}
 		return "", fmt.Errorf("SSH error: %v", err)
 	}
-	// Clean up remote logs/ and bundles/ after successful upload.
-	// Debug logs are already inside the uploaded bundle; no need to keep them on disk.
-	cleanupCmd := fmt.Sprintf("rm -f %s/logs/*.log %s/bundles/*.tar.gz %s/bundles/*.tar.xz", wlcBaseDir, wlcBaseDir, wlcBaseDir)
-	exec.Command("ssh", append(sshArgs(), sshTarget, cleanupCmd)...).Run() //nolint:errcheck
+	exec.Command("ssh", append(sshArgs(), sshTarget, remoteUploadCleanupCommand())...).Run() //nolint:errcheck
 	return remoteTraceLine(stderrBuf.String()), nil
+}
+
+// remoteUploadCleanupCommand removes a node's debug logs after a successful
+// upload; they are already inside the uploaded bundle. The node removes that
+// bundle itself, and bundles from earlier runs are not ours to delete.
+func remoteUploadCleanupCommand() string {
+	return maybeRemoteSudoShell("rm -f " + wlcBaseDir + "/logs/*.log")
 }
 
 // remoteTraceLine returns the status part of a node's end-of-run
