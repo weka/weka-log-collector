@@ -28,6 +28,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -66,14 +67,14 @@ var relativeTimeRe = regexp.MustCompile(
 )
 
 // rotatedFileSuffixRe matches filename suffixes that indicate a rotated/archived log file.
-// Matches: .1  .2  .gz  -20260301  -20251030T231050.log (dated build artifacts)
+// Matches: .1  .2  .gz  .xz  -20260301  -20251030T231050.log (dated build artifacts)
 // Does NOT match: .log  .json  (current active log extensions without an embedded timestamp)
 //
 // The -YYYYMMDDTHHMMSS.log case catches Weka driver build logs in
 // /opt/weka/data/driver/weka-driver/log/build-*.log — each is a one-shot
 // snapshot per kernel module rebuild, not an active tail, so they belong in
 // the rotation family and should be filtered by mtime against the time window.
-var rotatedFileSuffixRe = regexp.MustCompile(`(\.\d+|\.gz|-\d{8}|-\d{8}T\d{6}\.log)$`)
+var rotatedFileSuffixRe = regexp.MustCompile(`(\.\d+|\.gz|\.xz|\.zst|\.bz2|-\d{8}|-\d{8}T\d{6}\.log)$`)
 
 // ansiEscape matches ANSI/VT100 escape sequences (e.g. ESC[32m, ESC[0m).
 // Some containers (e.g. the Weka operator manager) emit colored log output;
@@ -91,7 +92,15 @@ func stripANSI(b []byte) []byte { return ansiEscape.ReplaceAll(b, nil) }
 // non-secret is far less harmful than leaking a credential. Plurals
 // (credentials:, passwords:, api_keys:) match too.
 var sensitiveKeyRe = regexp.MustCompile(
-	`(?i)(password|passwd|passphrase|pwd|pass|token|secret|secret[-_]?id|secret[-_]?key|api[-_]?key|auth|authtok|credential|private[-_]?key|access[-_]?key|signing[-_]?key)s?\s*:`)
+	`(?i)(password|passwd|passphrase|pwd|pass|token|secret|secret[-_]?id|secret[-_]?key|api[-_]?key|auth|authtok|credential|private[-_]?key|access[-_]?key|signing[-_]?key|` + secretNameEnds + `)s?\s*:`)
+
+// secretNameEnds matches names that hold a secret only when they end there:
+// masterKey, but not masterKeyName.
+const secretNameEnds = `(?:private|master|wrapped)[\w.-]*key|role[-_]?id`
+
+// jsonKeyName is a quoted key name that holds a credential: a credential
+// word anywhere in it, or secretNameEnds at its end.
+const jsonKeyName = `[\w.-]*(?:(?:password|passwd|pwd|pass|token|secret|api[-_]?key|auth|credential|private[-_]?key|access[-_]?key|signing[-_]?key)[\w.-]*|(?:` + secretNameEnds + `)s?)`
 
 // jsonSensitiveValueRe matches a JSON `"key": "value"` pair where the key
 // contains a credential-like substring. Captures the prefix (key + colon +
@@ -101,7 +110,7 @@ var sensitiveKeyRe = regexp.MustCompile(
 // honours backslash escapes ("a\"b" is one string); a string that only ends at
 // an escaped quote is still taken as the fallback.
 var jsonSensitiveValueRe = regexp.MustCompile(
-	`(?i)("[\w.-]*(?:password|passwd|pwd|pass|token|secret|api[-_]?key|auth|credential|private[-_]?key|access[-_]?key|signing[-_]?key)[\w.-]*"\s*:\s*)(?:"(?:[^"\\\n]|\\.)*"|"[^"\n]*")`)
+	`(?i)("` + jsonKeyName + `"\s*:\s*)(?:"(?:[^"\\\n]|\\.)*"|"[^"\n]*")`)
 
 // jsonSingleQuotedValueRe and jsonEscapedValueRe are the same key/value pair
 // as jsonSensitiveValueRe, written as a Python-style dict ('password': 'x')
@@ -109,9 +118,9 @@ var jsonSensitiveValueRe = regexp.MustCompile(
 // Both appear inside ordinary text lines (journal, output.log).
 var (
 	jsonSingleQuotedValueRe = regexp.MustCompile(
-		`(?i)('[\w.-]*(?:password|passwd|pwd|pass|token|secret|api[-_]?key|auth|credential|private[-_]?key|access[-_]?key|signing[-_]?key)[\w.-]*'[ \t]*:[ \t]*)'[^'\n]*'`)
+		`(?i)('` + jsonKeyName + `'[ \t]*:[ \t]*)'[^'\n]*'`)
 	jsonEscapedValueRe = regexp.MustCompile(
-		`(?i)(\\"[\w.-]*(?:password|passwd|pwd|pass|token|secret|api[-_]?key|auth|credential|private[-_]?key|access[-_]?key|signing[-_]?key)[\w.-]*\\"[ \t]*:[ \t]*\\")` +
+		`(?i)(\\"` + jsonKeyName + `\\"[ \t]*:[ \t]*\\")` +
 			escapedStringBody + `(\\")`)
 )
 
@@ -122,27 +131,20 @@ var (
 // not escaped consistently, so nothing is redacted less than before.
 const escapedStringBody = `(?:(?:[^"\\\n]|\\\\(?:\\\\|\\"|[^"\\\n])|\\[^"\\\n])*|(?:[^"\\\n]|\\[^"\n])*)`
 
-// jsonSensitiveArrayRe matches a JSON `"key": [...]` pair where the key contains
-// a credential-like substring and the value is a JSON array. Needed for fields
-// like join_secret that Weka stores as single-element string arrays.
+// jsonSensitiveArrayRe matches a JSON `"key": [...]` pair on one line where the
+// key contains a credential-like substring and the value is a JSON array.
+// redactSensitiveJSON handles arrays that parse; this is for those that do not.
 var jsonSensitiveArrayRe = regexp.MustCompile(
-	`(?i)("[\w.-]*(?:password|passwd|pwd|pass|token|secret|api[-_]?key|auth|credential|private[-_]?key|access[-_]?key|signing[-_]?key)[\w.-]*"\s*:\s*)\[(?:"(?:[^"\\]|\\(?s:.))*"|"[^"]*"|[^"\]])*\]`)
+	`(?i)("` + jsonKeyName + `"\s*:\s*)\[(?:"(?:[^"\\]|\\.)*"|"[^"]*"|[^"\]])*\]`)
 
-// jsonUnclosedArrayRe is the same pair when the content ends inside the array
-// (output cut short there), including a value string cut in the middle, and
-// jsonUnclosedValueRe a string value cut in the middle. Their strings honour
-// backslash escapes, so neither can match valid JSON, where every array and
-// string is closed. (The closed patterns also accept a string ended by an
-// escaped quote, a fallback for text that only looks like JSON.)
+// jsonUnclosedArrayRe and jsonUnclosedValueRe are the same pair when the line
+// ends inside the array or inside the string (a log line cut short). Their
+// strings honour backslash escapes, so neither can match a value that is
+// closed on the line.
 var jsonUnclosedArrayRe = regexp.MustCompile(
-	`(?i)("[\w.-]*(?:password|passwd|pwd|pass|token|secret|api[-_]?key|auth|credential|private[-_]?key|access[-_]?key|signing[-_]?key)[\w.-]*"\s*:\s*)\[(?:"(?:[^"\\]|\\(?s:.))*"|[^"\]])*(?:"(?:[^"\\]|\\(?s:.))*\\?)?\z`)
+	`(?i)("` + jsonKeyName + `"\s*:\s*)\[(?:"(?:[^"\\]|\\.)*"|[^"\]])*(?:"(?:[^"\\]|\\.)*\\?)?\z`)
 var jsonUnclosedValueRe = regexp.MustCompile(
-	`(?i)("[\w.-]*(?:password|passwd|pwd|pass|token|secret|api[-_]?key|auth|credential|private[-_]?key|access[-_]?key|signing[-_]?key)[\w.-]*"\s*:\s*)"(?:[^"\\\n]|\\.)*\\?\z`)
-
-// unclosedArrayTail is how much of the end of the content jsonUnclosedArrayRe
-// looks at: an array cut at the end starts well within it, and scanning only
-// the tail keeps large inputs fast.
-const unclosedArrayTail = 64 << 10
+	`(?i)("` + jsonKeyName + `"\s*:\s*)"(?:[^"\\\n]|\\.)*\\?\z`)
 
 // redactSensitiveYAML replaces the value of any YAML/text line whose key matches
 // sensitiveKeyRe with [REDACTED]. Only single-line scalar values are redacted;
@@ -169,30 +171,339 @@ func redactSensitiveYAMLLine(line []byte) []byte {
 	return line
 }
 
-// redactSensitiveJSON replaces the value of any JSON key whose name contains a
-// credential-like substring with [REDACTED]. Handles both string scalar values
-// ("key": "val") and array values ("key": [...]) — the latter covers fields like
-// join_secret that Weka stores as single-element arrays — and an array the
-// content ends inside.
+// Key names for redactSensitiveJSON. credentialNameRe names hold a credential
+// as a string or an array (join_secret), but also counters, timeouts and
+// nested settings, which stay. secretNameRe names hold one whatever its type.
+// keyBytesNameRe names hold one when the value is an array of numbers.
+var (
+	credentialNameRe = regexp.MustCompile(`(?i)^` + jsonKeyName + `$`)
+	secretNameRe     = regexp.MustCompile(
+		`(?i)(?:` + secretNameEnds + `|(?:private|master|wrapped)[\w.-]*key[-_]?bytes|(?:api|access|secret|signing)[-_]?key|key[-_]?pem|password|passwd|passphrase)s?$`)
+	keyBytesNameRe = regexp.MustCompile(`(?i)key(?:[-_]?bytes)?$`)
+)
+
+// redactSensitiveJSON replaces whole JSON values of credential-named keys with
+// [REDACTED], over several lines and with everything nested in them. It works
+// on any text: a value is taken from where it starts, so it does not matter
+// whether the text around it is a JSON document, one cut short or a log.
 func redactSensitiveJSON(b []byte) []byte {
-	// The end-of-content passes run first: a closed-pattern match on a cut
-	// value (taking an escaped quote as the end) would hide the rest of it.
-	b = redactUnclosedTail(b, jsonUnclosedArrayRe, `["[REDACTED]"`)
-	b = redactUnclosedTail(b, jsonUnclosedValueRe, `"[REDACTED]`)
-	b = jsonSensitiveValueRe.ReplaceAll(b, []byte(`$1"[REDACTED]"`))
-	b = jsonSensitiveArrayRe.ReplaceAll(b, []byte(`$1["[REDACTED]"]`))
+	var out []byte
+	last, off := 0, 0 // b[last:] not yet copied to out
+	bad := 0          // where the last broken object or array breaks
+	for {
+		i := bytes.IndexByte(b[off:], ':')
+		if i < 0 {
+			break
+		}
+		off += i + 1
+		name := quotedKeyBefore(b, off-1, '"')
+		if !hasCredentialHint(name) {
+			continue
+		}
+		start := off + indent(b[off:]) // not over a line break: a log line can end here
+		if start == len(b) || !isSecretJSON(name, b[start:]) {
+			continue
+		}
+		end, ok := jsonValueEnd(b, start, bad)
+		if ok && isEmptyJSON(b[start:end]) {
+			continue
+		}
+		if !ok {
+			if b[start] != '[' && b[start] != '{' {
+				continue // left to the line patterns
+			}
+			bad = end
+			if end = brokenJSONEnd(b, start, bad); end < 0 {
+				continue
+			}
+		}
+		out = append(out, b[last:start]...)
+		if b[start] == '[' {
+			out = append(out, `["[REDACTED]"]`...)
+		} else {
+			out = append(out, `"[REDACTED]"`...)
+		}
+		last, off = end, end
+	}
+	if out == nil {
+		return b
+	}
+	return append(out, b[last:]...)
+}
+
+// isSecretJSON reports whether the JSON value that v starts with is a secret
+// under this key name. Only its type is looked at, and for an array its first
+// element.
+func isSecretJSON(name, v []byte) bool {
+	switch v[0] {
+	case '"':
+		return credentialNameRe.Match(name)
+	case '[':
+		if credentialNameRe.Match(name) || secretNameRe.Match(name) {
+			return true
+		}
+		v = bytes.TrimLeft(v, "[ \t\r\n")
+		return len(v) > 0 && isJSONNumberStart(v[0]) && keyBytesNameRe.Match(name) &&
+			!bytes.Contains(asciiLower(name), []byte("public"))
+	}
+	return (v[0] == '{' || isJSONNumberStart(v[0])) && secretNameRe.Match(name)
+}
+
+func isJSONNumberStart(c byte) bool { return c == '-' || '0' <= c && c <= '9' }
+
+// isEmptyJSON reports whether v is "", [] or {}.
+func isEmptyJSON(v []byte) bool {
+	return len(v) >= 2 && !isJSONNumberStart(v[0]) && len(bytes.TrimSpace(v[1:len(v)-1])) == 0
+}
+
+// jsonValueEnd returns the end of the JSON value that starts at b[start], or
+// len(b) when the content ends inside it. If it is not valid JSON, ok is false
+// and end is where it breaks. bad is where the value before it broke: an
+// object or array that starts inside that one breaks there too, unless it is a
+// short complete one. So many open brackets are not read to the end each time.
+func jsonValueEnd(b []byte, start, bad int) (end int, ok bool) {
+	limit := len(b)
+	if start < bad && b[start] != '"' {
+		limit = min(bad, start+512)
+	}
+	dec := json.NewDecoder(bytes.NewReader(b[start:limit]))
+	var v json.RawMessage
+	err := dec.Decode(&v)
+	var syntaxErr *json.SyntaxError
+	switch {
+	case err == nil:
+		return start + int(dec.InputOffset()), true
+	case limit < len(b):
+		return bad, false
+	case errors.Is(err, io.ErrUnexpectedEOF):
+		return len(b), true
+	case errors.As(err, &syntaxErr):
+		return start + int(syntaxErr.Offset) - 1, false
+	}
+	return start, false
+}
+
+// jsonScalarLineRe is a line with one scalar of a pretty-printed object or
+// array, with or without its key. A string may be cut.
+var jsonScalarLineRe = regexp.MustCompile(
+	`^\s*(?:"(?:[^"\\]|\\.)*"\s*:\s*)?(?:"(?:[^"\\]|\\.)*\\?"?|-?\d[\d.eE+-]*|true|false|null)\s*,?\s*$`)
+
+// brokenJSONEnd returns how far to redact the object or array that starts at
+// b[start] and is no longer valid JSON at b[bad], for example because it was
+// cut and another log line follows. These are the rest of its first line and
+// the lines after it that are indented deeper or hold a single scalar. It
+// returns -1 if the value breaks on its first line: that is left to the line
+// patterns.
+func brokenJSONEnd(b []byte, start, bad int) int {
+	nl := bytes.IndexByte(b[start:min(len(b), bad+1)], '\n')
+	if nl < 0 && len(bytes.TrimSpace(b[bad:min(len(b), bad+1)])) > 0 {
+		return -1
+	}
+	key := indent(b[bytes.LastIndexByte(b[:start], '\n')+1:])
+	line, _, _ := bytes.Cut(b[start:], []byte("\n"))
+	end := start + len(line)
+	for end < len(b) {
+		line, _, _ = bytes.Cut(b[end+1:], []byte("\n"))
+		if len(bytes.TrimSpace(line)) == 0 || indent(line) <= key && !jsonScalarLineRe.Match(line) {
+			break
+		}
+		end += 1 + len(line)
+	}
+	return start + len(bytes.TrimRight(b[start:end], " \t\r"))
+}
+
+// indent returns the number of spaces and tabs that line starts with.
+func indent(line []byte) int { return len(line) - len(bytes.TrimLeft(line, " \t")) }
+
+// variableNameRe are the names whose value redactNameValuePairs replaces
+// (DBPASS and DB_PASSWORD_1, but not NO_BYPASS).
+var variableNameRe = regexp.MustCompile(`(?i)(?:` + assignmentWords + `|_auth|(?:^|[^y])pass|^pwd)s?(?:_?\d+)?$`)
+
+// nameValueRes match an environment variable as kubectl prints it: name and
+// value next to each other in JSON, in JSON inside a JSON string (the
+// last-applied-configuration annotation) and in YAML. Group 1 is the name,
+// group 2 the value.
+var nameValueRes = []*regexp.Regexp{
+	regexp.MustCompile(`"name"\s*:\s*"([\w.-]+)"\s*,\s*"value"\s*:\s*"((?:[^"\\\n]|\\.)+)`),
+	regexp.MustCompile(`\\"name\\"\s*:\s*\\"([\w.-]+)\\"\s*,\s*\\"value\\"\s*:\s*\\"(` + escapedStringBody + `)(?:\\"|\n|$)`),
+	regexp.MustCompile(`name:[ \t]*["']?([\w.-]+)["']?[ \t]*\r?\n[ \t]*value:[ \t]*([^\s](?:.*[^\s])?)`),
+}
+
+// redactNameValuePairs replaces the value of variables with a credential name.
+func redactNameValuePairs(b []byte) []byte {
+	if !bytes.Contains(b, []byte("value")) {
+		return b
+	}
+	for _, re := range nameValueRes {
+		var out []byte
+		last := 0
+		for _, m := range re.FindAllSubmatchIndex(b, -1) {
+			if m[0] < last {
+				continue // inside the value before
+			}
+			yaml := b[m[0]] == 'n'
+			if yaml && m[0] > 0 && !isRegexpSpace(b[m[0]-1]) || !variableNameRe.Match(b[m[2]:m[3]]) {
+				continue // hostname: or a harmless name
+			}
+			if v := b[m[4]:m[5]]; len(v) == 0 || yaml && len(bytes.Trim(v, `"'`)) == 0 {
+				continue
+			}
+			out = append(append(out, b[last:m[4]]...), "[REDACTED]"...)
+			last = m[5]
+			if yaml {
+				out, last = redactYAMLContinuation(out, b, last)
+			}
+		}
+		if out != nil {
+			b = append(out, b[last:]...)
+		}
+	}
 	return b
 }
 
-// redactUnclosedTail replaces what follows group 1 of an end-anchored match
-// of re in the last unclosedArrayTail bytes of b with repl.
-func redactUnclosedTail(b []byte, re *regexp.Regexp, repl string) []byte {
-	tail := max(len(b)-unclosedArrayTail, 0)
-	if loc := re.FindSubmatchIndex(b[tail:]); loc != nil {
-		end := tail + loc[3]
-		b = append(b[:end:end], repl...)
+// redactYAMLContinuation redacts the lines of a value that goes on after its
+// first line, which ends at b[pos]: those indented deeper than its key. It
+// returns out with what was copied from b, and the new position in b.
+func redactYAMLContinuation(out, b []byte, pos int) ([]byte, int) {
+	key := indent(b[bytes.LastIndexByte(b[:pos], '\n')+1:])
+	for end := pos; ; {
+		nl := bytes.IndexByte(b[end:], '\n')
+		if nl < 0 {
+			return out, pos
+		}
+		start := end + nl + 1
+		line, _, _ := bytes.Cut(b[start:], []byte("\n"))
+		text := bytes.TrimSpace(line)
+		end = start
+		if len(text) == 0 {
+			continue
+		}
+		n := indent(line)
+		if n <= key {
+			return out, pos
+		}
+		out = append(append(out, b[pos:start+n]...), "[REDACTED]"...)
+		pos = start + n + len(text)
+		end = pos
 	}
-	return b
+}
+
+// redactUnclosedTail replaces what follows group 1 of an end-anchored match
+// of re with repl.
+func redactUnclosedTail(line []byte, re *regexp.Regexp, repl string) []byte {
+	if loc := re.FindSubmatchIndex(line); loc != nil {
+		line = append(line[:loc[3]:loc[3]], repl...)
+	}
+	return line
+}
+
+// pemBase64 are the bytes of a PEM body line.
+const pemBase64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/="
+
+// pemWindow is how far behind a BEGIN line its END line is looked for; an
+// 8192-bit RSA key is about 6 KB.
+const pemWindow = 16 << 10
+
+var (
+	pemBeginRe = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----`)
+	pemEndRe   = regexp.MustCompile(`-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----`)
+	// pemInlineRe is the part of a key body on the line of its BEGIN, with
+	// line breaks written as \n (also escaped twice), as #012 or \012 (syslog)
+	// or as spaces.
+	pemInlineRe = regexp.MustCompile(`^(?:(?:\\+(?:[nrt/]|012)|#012|[ \t])*[A-Za-z0-9+/=]{16,})*(?:\\+[nrt/]|[A-Za-z0-9+/=])*`)
+	// pemRunRe is key body anywhere on a line between BEGIN and END,
+	// pemLastRunRe also the shorter rest at the end of a block. Group 1 is a
+	// line break or colour code before it, which is kept.
+	pemRunRe     = regexp.MustCompile(`(\\+[nrt]|\x1b\[[\d;]*m)?(?:[A-Za-z0-9+/=]|\\+/){40,}`)
+	pemLastRunRe = regexp.MustCompile(`(\\+[nrt]|\x1b\[[\d;]*m)?(?:[A-Za-z0-9+/=]|\\+/){16,}`)
+)
+
+// redactPEM replaces the body of private key blocks, also of those cut short
+// (no END line) and those with a prefix on every line or in quotes. Other text
+// between the lines of a block stays.
+func redactPEM(b []byte) []byte {
+	if !bytes.Contains(b, []byte("PRIVATE KEY-----")) && !bytes.Contains(b, []byte("PRIVATE KEY BLOCK-----")) {
+		return b
+	}
+	var out []byte
+	for {
+		m := pemBeginRe.FindIndex(b)
+		if m == nil {
+			break
+		}
+		out = append(out, b[:m[1]]...)
+		b = b[m[1]:]
+		block := b[:min(len(b), pemWindow)]
+		if next := pemBeginRe.FindIndex(block); next != nil {
+			block = block[:next[0]]
+		}
+		n, tail := 0, -1
+		if end := pemEndRe.FindIndex(block); end != nil && !bytes.ContainsAny(block[:end[0]], "\n\"'") {
+			n = end[0] // the whole block is on one line
+		} else {
+			n = pemInlineRe.FindIndex(b)[1]
+			if end != nil {
+				tail = len(b) - end[0]
+			}
+		}
+		if n > 0 {
+			out = append(out, "[REDACTED]"...)
+			b = b[n:]
+		}
+		out, b = redactPEMLines(out, b, tail)
+	}
+	return append(out, b...)
+}
+
+// redactPEMLines copies the rest of the current line and the key body lines
+// after it from b to out, with the body part redacted, and returns out and
+// what is left of b. It stops at the END line, which starts tail bytes before
+// the end of b, or without one (-1) at the first line that is no key body.
+func redactPEMLines(out, b []byte, tail int) ([]byte, []byte) {
+	inBody := true // the line before was BEGIN or key body
+	red, runRe := []byte("${1}[REDACTED]"), pemRunRe
+	for {
+		nl := bytes.IndexByte(b, '\n')
+		if end := len(b) - tail; tail >= 0 && (nl < 0 || end <= nl) {
+			return append(out, pemLastRunRe.ReplaceAll(b[:end], red)...), b[end:]
+		}
+		if nl < 0 {
+			return out, b
+		}
+		cur := b[:nl+1]
+		if tail >= 0 {
+			cur = runRe.ReplaceAll(cur, red)
+		} else if pemBeginRe.Match(cur) {
+			return out, b // another block on this line
+		}
+		out, b = append(out, cur...), b[nl+1:]
+		line, rest, more := bytes.Cut(b, []byte("\n"))
+		if tail >= 0 && len(b)-tail <= len(line) {
+			continue // the END line
+		}
+		next, _, _ := bytes.Cut(rest, []byte("\n"))
+		text := bytes.TrimRight(line, " \t\r")
+		i := bytes.LastIndexAny(text, " \t") + 1
+		// The last word is key body if it is base64 and either long, on a
+		// line of its own, or the short remainder that ends the block.
+		word := text[i:]
+		if pemBeginRe.Match(line) {
+			return out, b
+		} else if len(word) > 0 && len(bytes.Trim(word, pemBase64)) == 0 &&
+			(len(word) >= 40 || len(word) >= 16 && len(bytes.TrimSpace(text[:i])) == 0 || inBody && (!more || pemEndRe.Match(next))) {
+			out = append(append(out, text[:i]...), "[REDACTED]"...)
+			b = b[len(text):]
+			inBody = true
+		} else if tail < 0 {
+			return out, b
+		} else {
+			runRe = pemRunRe
+			if pemEndRe.Match(next) {
+				runRe = pemLastRunRe
+			}
+			inBody = runRe.Match(line)
+		}
+	}
 }
 
 // valuePatternRes matches credential values by their shape or context, not by
@@ -202,15 +513,20 @@ func redactUnclosedTail(b []byte, re *regexp.Regexp, repl string) []byte {
 //
 //	[1] HTTP Authorization header (also Proxy-Authorization and Go's
 //	    map[Authorization:[...]] form) with the Bearer, Token, Basic,
-//	    Negotiate, NTLM, ApiKey, SSWS or AWS scheme
+//	    Negotiate, NTLM, ApiKey, SSWS, AWS, SRT or Digest scheme, or a long value
 //	[2] CLI flag whose name contains a credential substring (aligned with sensitiveKeyRe):
 //	    --token, --access-token, --refresh-token, --join-secret, --private-key, etc.
 //	    cliFlagRe takes a bare value, cliFlagQuotedRe a quoted one
-//	    (--admin-password 'x', --db-pwd="x", JSON-escaped \"x\").
+//	    (--admin-password 'x', --db-pwd="x", JSON-escaped \"x\"), and
+//	    argvListRe the next element of an argument list.
 //	[3] Weka SRT token: a bare SRT… string of ≥20 chars (download/activation tokens)
 //	[4] KEY=value assignments whose name ends in a credential word (redactAssignments)
 //	[5] HashiCorp Vault tokens (hvs./hvb./hvr.)
 //	[6] positional passwords on the weka CLI (wekaCLIPasswordRe)
+//	[7] user:password@ in a URL, and any user@ in an http(s) URL, where it can
+//	    be a token (ssh://git@host stays)
+//	[8] password options without a telling name of other tools, and passwords
+//	    piped into them (toolPasswordRe, echoPasswordRe)
 //
 // Values are bounded by [^\s"',;]+ rather than \S+ so that structural
 // delimiters (quotes, commas, semicolons) in JSON/YAML context are never
@@ -218,16 +534,22 @@ func redactUnclosedTail(b []byte, re *regexp.Regexp, repl string) []byte {
 // Separators use [ \t] rather than \s so a match never crosses a line break.
 var (
 	authHeaderRe = regexp.MustCompile(
-		`(?i)(Authorization[ \t]*[:=][ \t]*\[?[ \t]*(?:Bearer|Token|Basic|Negotiate|NTLM|ApiKey|SSWS|AWS)[ \t]+"?)[^\s"',;\]]+`)
+		`(?i)(Authorization[ \t]*[:=][ \t]*\[?[ \t]*(?:Bearer|Token|Basic|Negotiate|NTLM|ApiKey|SSWS|AWS|SRT)[ \t]+"?)(?:[^\s"',;\[\]\\]|\\[^\s"])(?:[^\s"',;\]\\]|\\[^\s"])*`)
+	// A long value is taken as a secret with any scheme, or without one.
+	authHeaderLongRe = regexp.MustCompile(
+		`(?i)(Authorization[ \t]*[:=][ \t]*\[?[ \t]*(?:[\w-]+[ \t]+)?"?)(?:[^\s"',;\[\]\\]|\\[^\s"]){20,}`)
+	// The Digest scheme has a list of parameters instead: a="x", b=y.
+	authDigestRe = regexp.MustCompile(
+		`(?i)(Authorization[ \t]*[:=][ \t]*\[?[ \t]*Digest[ \t]+)` + digestParam + `(?:,[ \t]*` + digestParam + `)*`)
 	cliFlagRe = regexp.MustCompile(
-		`(?i)(--[a-z0-9_-]*(?:password|passwd|pwd|pass|token|secret|api[-_]?key|auth|credential|private[-_]?key|access[-_]?key|signing[-_]?key)[a-z0-9_-]*(?:=|[ \t]+))(?:\\[^"]|[^\s"',;\\])[^\s"',;]*`)
+		`(?i)(` + credentialFlag + `(?:=|[ \t]+))(?:\\+[^"\\]|[^\s"',;\\])(?:\\+[^\s"',;\\]|[^\s"',;\\])*`)
 	// The quoted value must end the argument (space, shell separator, comma,
 	// the other quote of an enclosing string, or end of line after the
 	// closing quote), so a flag at the end of a quoted string
 	// ("cmd --join-secret ", next) is not taken as one. Double-quoted values
 	// honour backslash escapes.
 	cliFlagQuotedRe = regexp.MustCompile(
-		`(?i)(--[a-z0-9_-]*(?:password|passwd|pwd|pass|token|secret|api[-_]?key|auth|credential|private[-_]?key|access[-_]?key|signing[-_]?key)[a-z0-9_-]*(?:=|[ \t]+))(?:"(?:[^"\\\n]|\\.)+"|'[^'\n]+'|\\"` + escapedStringBody + `\\")([\s;|&)'",]|$)`)
+		`(?i)(` + credentialFlag + `(?:=|[ \t]+))(?:"(?:[^"\\\n]|\\.)+"|'[^'\n]+'|\\"` + escapedStringBody + `\\")([\s;|&)'",]|$)`)
 	srtTokenRe = regexp.MustCompile(
 		`\bSRT[A-Za-z0-9+/._=-]{20,}`)
 	// [4] NAME=value (shell env, ini, URL query) where NAME ends in a
@@ -244,21 +566,55 @@ var (
 	//     backslash and stops at structural delimiters. redactAssignments
 	//     drops matches that would cross a string boundary.
 	assignmentRe = regexp.MustCompile(
-		`(?i)[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|secret[-_]?id|secret[-_]?key|token|authtok|api[-_]?key|access[-_]?key|private[-_]?key|signing[-_]?key|credential|_pass|_pwd|pgpass)s?(?:\\?["'])?(?:=>[ \t]*|=|[ \t]+=>?[ \t]*)` +
+		`(?i)[A-Za-z0-9_.-]*` + assignmentWords + `s?(?:\\?["'])?(?:=>[ \t]*|=|[ \t]+=>?[ \t]*)` +
 			`(\\"` + escapedStringBody + `\\"|"(?:[^"\\\n]|\\.)+"|'[^'\n]+'|` + bareValue + `)`)
 	// [5] HashiCorp Vault tokens (service, batch, recovery) by shape.
 	vaultTokenRe = regexp.MustCompile(
 		`\bhv[sbr]\.[A-Za-z0-9_-]{20,}`)
 	// [6] built from cliPasswordPositions.
 	wekaCLIPasswordRe = buildWekaCLIPasswordRe()
+	// [7] The password may hold an @, so the last one before the path counts.
+	urlCredentialsRe = regexp.MustCompile(
+		`(?i)(\b[a-z][a-z0-9+.-]*://)[^\s/"'<>\\?#@:]*:[^\s/"'<>\\?#]*@|(\bhttps?://)[^\s/"'<>\\?#]+@`)
 )
 
+// credentialFlag is a long option whose name holds a credential word.
+const credentialFlag = `--[a-z0-9_-]*(?:password|passwd|pwd|pass|token|secret|api[-_]?key|auth|credential|private[-_]?key|access[-_]?key|signing[-_]?key|role[-_]?id)[a-z0-9_-]*`
+
+// assignmentWords are the words at the end of a variable's name that make its
+// value a secret (DB_PASSWORD, but not DB_PASSWORD_FILE).
+const assignmentWords = `(?:password|passwd|passphrase|secret|secret[-_]?id|secret[-_]?key|token|authtok|api[-_]?key|access[-_]?key|private[-_]?key|signing[-_]?key|credential|_pass|_pwd|pgpass|sshpass|` + secretNameEnds + `)`
+
+const digestParam = `[\w-]+=(?:\\?"(?:[^"\\\n]|\\[^"\n])*(?:\\?")?|[^\s"',;\\\]]*)`
+
+func redactAuthHeaders(b []byte) []byte {
+	b = authHeaderRe.ReplaceAll(b, []byte("${1}[REDACTED]"))
+	b = authDigestRe.ReplaceAll(b, []byte("${1}[REDACTED]"))
+	return authHeaderLongRe.ReplaceAll(b, []byte("${1}[REDACTED]"))
+}
+
+// argvListRe is a credential flag and its value as two elements of a quoted
+// argument list on one line: ["--token", "x"], ['--token', 'x'], and the
+// former inside a JSON string. The value may not be another long option.
+var argvListRe = regexp.MustCompile(
+	`(?i)(\\?["']` + credentialFlag + `\\?["'][ \t]*,[ \t]*)` +
+		`(?:(")-?(?:[^"\\\n-]|\\.)(?:[^"\\\n]|\\.)*"|(')-?[^'\n-][^'\n]*'|(\\")-?[^"\\\n-]` + escapedStringBody + `\\")([\s)\]},'"\\]|$)`)
+
+func redactArgvLists(line []byte) []byte {
+	return argvListRe.ReplaceAllFunc(line, func(m []byte) []byte {
+		if bytes.HasPrefix(bytes.TrimLeft(m, `\"'`), []byte("--no-")) {
+			return m // takes no value
+		}
+		return argvListRe.ReplaceAll(m, []byte("${1}${2}${3}${4}[REDACTED]${2}${3}${4}${5}"))
+	})
+}
+
 // Building blocks for wekaCLIPasswordRe: zero or more options (the weka CLI's
-// valueless flags first, as defined in the CLI's common parameters plus
-// --debug/--no-restart, then options that take a value) and one positional
+// valueless flags first, as defined in the CLI's common parameters plus those
+// of the listed commands, then options that take a value) and one positional
 // (non-option) argument. Same-line only.
 const (
-	cliOpts       = `(?:[ \t]+(?:--(?:debug|force|json|no-restart|help|verbose|raw-units|utc|no-header|confirmation|without-agent|purge)|(?-i:-[hJRUfv]))\b|[ \t]+--?[A-Za-z][\w-]*(?:=\S*|[ \t]+[^\s-]\S*))*`
+	cliOpts       = `(?:[ \t]+(?:--(?:debug|force|json|no-restart|help|verbose|raw-units|utc|no-header|confirmation|without-agent|purge|restart|pack)|(?-i:-[hJRUfv]))\b|[ \t]+--?[A-Za-z][\w-]*(?:=\S*|[ \t]+[^\s-]\S*))*`
 	cliPositional = `[ \t]+[^\s-]\S*`
 )
 
@@ -306,6 +662,10 @@ var cliPasswordPositions = []struct {
 	{"local resources join-token", 1},
 	{"cluster license payg", 2},
 	{"s3 bucket migrate attach", 4},
+	{"nfs kerberos registration setup-ad", 3},
+	{"debug smb user", 2},
+	{"driver sign", 3},
+	{"cloud update", 4},
 }
 
 // buildWekaCLIPasswordRe builds one regexp for all cliPasswordPositions:
@@ -326,7 +686,153 @@ func buildWekaCLIPasswordRe() *regexp.Regexp {
 		alts = append(alts, alt)
 	}
 	return regexp.MustCompile(`(?i)(\bweka` + cliOpts + `[ \t]+(?:` + strings.Join(alts, "|") + `)[ \t]+)` +
-		`(?:"[^"\n]*"|'[^'\n]*'|[^\s"'-][^\s"']*)`)
+		`(?:"[^"\n]*"|'[^'\n]*'|\\"` + escapedStringBody + `\\"|\\+"[^"\\\n]*\\+"|(?:[^\s"'\\-]|\\+[^\s"'\\])(?:[^\s"'\\]|\\+[^\s"'\\])*)`)
+}
+
+// toolPasswordRe matches the password options of other command-line tools,
+// which have no name to go by (sshpass -p x, curl -u user:x). Group 1 is
+// everything before the value, 2 to 4 its quote, 5 what follows the quote.
+// echoPasswordRe is a password piped into a tool (echo user:x | chpasswd).
+// redactToolPasswords runs them only on lines that name one of the tools.
+var (
+	toolPasswordRe = regexp.MustCompile(`(\b(?:` + strings.Join([]string{
+		// Not the options of the command that sshpass runs (ssh -p 22).
+		`sshpass(?:\\?["'],[ \t]*|(?:[ \t]+-(?:v|P[ \t]*\S+))*[ \t]+)` + toolFlag(`-p`),
+		`pcs` + toolArgs + toolFlag(`-p`),
+		`ldap[a-z]+` + toolArgs + toolFlag(`-w`),
+		`ipmitool` + toolArgs + toolFlag(`-P`),
+		`ipmitool` + toolArgs + `user[ \t]+set[ \t]+password[ \t]+\w+[ \t]+`,
+		`curl` + toolArgs + toolFlag(`-[A-Za-z]*[uU]\b|--(?:proxy-)?user\b|-[uU]`),
+		`(?:net[ \t]+ads|smbclient)` + toolArgs + toolFlag(`-U`),
+		`(?:mysql[a-z]*|mariadb[a-z-]*)` + toolArgs + toolFlag(`-p`),
+		`aws` + toolArgs + `configure[ \t]+set[ \t]+[\w.-]*(?:secret_access_key|session_token)[ \t]+`,
+	}, "|") + `))` +
+		`(?:(?:(")(?:[^"\\\n]|\\.)+"|(')[^'\n]+'|(\\")` + escapedStringBody + `\\")([\s;|&)\]},'"\\]|$)` +
+		`|["'][^\s"',:;\])}][^"'\n]*$` + // cut before the closing quote
+		// A bare word, which may go on with a quoted part (user:'x').
+		`|[^\s"'\\;|&<>()-](?:[^\s"'\\]|\\[^\s"']|"[^\s"',:;\])}][^"\n]*"|'[^\s"',:;\])}][^'\n]*'|\\"[^\s"',:;\])}\\][^"\\\n]*\\")*)`)
+	echoPasswordRe = regexp.MustCompile(
+		`(\b(?:echo|printf)[ \t]+(?:-[a-zA-Z]+[ \t]+)?)(?:"[^"\n]*"|'[^'\n]*'|` + echoText + `)` + echoText + `*?([ \t]*\|[ \t]*(?:(?:` + sudoCmd + `[ \t]+)?` + toolDir + `(?:chpasswd|passwd|adcli|kinit)\b|` + sudoCmd + `[ \t]+-[A-Za-z]*S\b|[^|\n]*--password-stdin))`)
+)
+
+// echoText is a part of what echo prints. It does not run on into the next
+// command, the next line of a script or, in JSON, the next string.
+const echoText = `(?:"[^\s"',:}\]][^"\n]*"|'[^\s"',:}\]][^'\n]*'|[^|;"'\\\n]|\\[^n\n])`
+
+const (
+	toolDir = `(?:/[\w./-]*/)?`
+	sudoCmd = toolDir + `sudo(?:[ \t]+(?:-[ugpU][ \t]+\S+|-\S+))*?`
+)
+
+// toolArgs is what may stand between a tool's name and one of its options:
+// other arguments of the same command. A shell separator ends it, unless it is
+// inside an argument (http://h/?a=1&b=2). The name may be quoted, as in an
+// argument list ['curl', '-u', 'x'].
+const toolArgs = `(?:\\?["'],[ \t]*|[ \t]+)(?:(?:"[^"\n]*"|'[^'\n]*'|[^\s;|&](?:[;|&]+[^\s;|&]+)+|[^\n;|&])*?(?:[ \t]|["'],))??`
+
+// toolFlag is an option with its value right behind it, after spaces, or as
+// the next element of an argument list.
+func toolFlag(flag string) string {
+	return `(?:(?:` + flag + `)[ \t]*|\\?["'](?:` + flag + `)\\?["'],[ \t]*)`
+}
+
+// toolHints: a line can match toolPasswordRe or echoPasswordRe only if it has
+// the first word of a row and one of the others.
+var toolHints = [][][]byte{
+	{[]byte("-p"), []byte("sshpass"), []byte("pcs"), []byte("ipmitool"), []byte("mysql"), []byte("mariadb")},
+	{[]byte("-w"), []byte("ldap")},
+	{[]byte("-u"), []byte("ads"), []byte("smbclient")},
+	{[]byte("curl"), []byte("-")},
+	{[]byte("configure"), []byte("aws")},
+	{[]byte("password"), []byte("ipmitool")},
+	{[]byte("|"), []byte("echo"), []byte("printf")},
+}
+
+func mayHoldToolPassword(lower []byte) bool {
+	for _, row := range toolHints {
+		if !bytes.Contains(lower, row[0]) {
+			continue
+		}
+		for _, w := range row[1:] {
+			if bytes.Contains(lower, w) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func redactToolPasswords(line []byte) []byte {
+	line = toolPasswordRe.ReplaceAll(line, []byte("${1}${2}${3}${4}[REDACTED]${2}${3}${4}${5}"))
+	return echoPasswordRe.ReplaceAll(line, []byte("${1}[REDACTED]${2}"))
+}
+
+// auditCommandRe matches the audit records that hold a command line, as
+// written by auditd, the journal and the kernel (1309 is EXECVE, 1327
+// PROCTITLE, 1123 USER_CMD). SYSCALL records also have a0= to a3=, but those
+// are register values.
+var auditCommandRe = regexp.MustCompile(
+	`\btype=(?:EXECVE|PROCTITLE|USER_CMD|1309|1327|1123) (?:msg=)?audit\(|\baudit(?:\[\d+\])?: (?:EXECVE|PROCTITLE|USER_CMD) `)
+
+// auditArgRe is one argument of an EXECVE record or the command of the other
+// two: in quotes (escaped in a JSON string), or in hex when it holds a space,
+// a quote or a control character. A long argument is written in parts
+// (a1[0]=, a1[1]=).
+var auditArgRe = regexp.MustCompile(`\b(a\d+(?:\[\d+\])?|proctitle|cmd)=(\\?"[^"]*"?|[0-9A-Fa-f]+)`)
+
+func mayHoldAuditCommand(lower []byte) bool {
+	return bytes.Contains(lower, []byte("audit")) &&
+		(bytes.Contains(lower, []byte("execve")) || bytes.Contains(lower, []byte("proctitle")) ||
+			bytes.Contains(lower, []byte("user_cmd")) || bytes.Contains(lower, []byte("type=1")))
+}
+
+// redactAuditLine replaces the arguments in an audit record, except the
+// program name a0, if the decoded command line holds a secret. They are also
+// replaced when that cannot be told: in a record with an argument in parts,
+// and in one that only continues the argument list of the record before it.
+// Other records are returned unchanged.
+func redactAuditLine(line []byte) []byte {
+	if !auditCommandRe.Match(line) {
+		return line
+	}
+	ms := auditArgRe.FindAllSubmatchIndex(line, -1)
+	var args []string
+	hide := false
+	for i, m := range ms {
+		name, v := string(line[m[2]:m[3]]), line[m[4]:m[5]]
+		if strings.HasSuffix(name, "]") || i == 0 && name[0] == 'a' && name != "a0" {
+			hide = true
+		}
+		if v[0] == '"' || v[0] == '\\' {
+			args = append(args, strings.Trim(string(v), `\"`))
+		} else {
+			text := make([]byte, len(v)/2)
+			n, _ := hex.Decode(text, v) // what comes before an error counts
+			args = append(args, strings.Split(string(text[:n]), "\x00")...)
+		}
+	}
+	text := strings.Join(args, " ")
+	for i, a := range args {
+		hide = hide || i < len(args)-1 && endsWithBareCredentialFlag([]byte(a))
+		// Quoted, so that a separator in an argument does not end the command.
+		if strings.ContainsAny(a, " \n;|&") {
+			args[i] = `"` + strings.NewReplacer(`"`, "'", "\n", " ").Replace(a) + `"`
+		}
+	}
+	if !hide && redactText(text) == text {
+		if text = strings.Join(args, " "); redactText(text) == text {
+			return line
+		}
+	}
+	var out []byte
+	last := 0
+	for _, m := range ms {
+		if string(line[m[2]:m[3]]) != "a0" {
+			out = append(append(out, line[last:m[4]]...), "[REDACTED]"...)
+			last = m[5]
+		}
+	}
+	return append(out, line[last:]...)
 }
 
 // redactAssignments applies assignmentRe, skipping only matches whose quoted
@@ -399,17 +905,20 @@ func skipAssignmentValue(b []byte, nameStart, vs, ve int) bool {
 
 // redactSensitiveValues applies value-shape redaction that the key-name passes
 // miss: HTTP Authorization headers, CLI flag values, bare Weka SRT and Vault
-// tokens, NAME=value assignments and positional weka CLI passwords.
+// tokens, NAME=value assignments, positional weka CLI passwords, URL logins
+// and the password options of other tools.
 // Safe to run on arbitrary text — content without matches is returned unchanged.
 func redactSensitiveValues(b []byte) []byte {
-	b = authHeaderRe.ReplaceAll(b, []byte("${1}[REDACTED]"))
+	b = redactAuthHeaders(b)
 	b = cliFlagRe.ReplaceAll(b, []byte("${1}[REDACTED]"))
 	b = cliFlagQuotedRe.ReplaceAll(b, []byte("${1}[REDACTED]${2}"))
+	b = redactArgvLists(b)
 	b = srtTokenRe.ReplaceAll(b, []byte("[REDACTED]"))
 	b = redactAssignments(b)
 	b = vaultTokenRe.ReplaceAll(b, []byte("[REDACTED]"))
 	b = wekaCLIPasswordRe.ReplaceAll(b, []byte("${1}[REDACTED]"))
-	return b
+	b = urlCredentialsRe.ReplaceAll(b, []byte("${1}${2}[REDACTED]@"))
+	return redactToolPasswords(b)
 }
 
 // credentialHints are lowercase substrings at least one of which appears in
@@ -417,13 +926,14 @@ func redactSensitiveValues(b []byte) []byte {
 // lines) skip all regular expressions.
 var credentialHints = [][]byte{
 	[]byte("pass"), []byte("pwd"), []byte("token"), []byte("secret"), []byte("key"),
-	[]byte("auth"), []byte("credential"), []byte("srt"), []byte("hvs."), []byte("hvb."), []byte("hvr."),
+	[]byte("auth"), []byte("credential"), []byte("role"), []byte("srt"), []byte("hvs."), []byte("hvb."), []byte("hvr."),
 }
 
 // cliPasswordHints: a line can hold a positional weka CLI password only if it
 // has "weka" and one of these subcommand words.
 var cliPasswordHints = [][]byte{
 	[]byte("login"), []byte("passwd"), []byte("add"), []byte("create"), []byte("setup"), []byte("domain"), []byte("payg"), []byte("attach"),
+	[]byte("smb"), []byte("sign"), []byte("cloud"),
 }
 
 // lineMayHoldSecret is the cheap prefilter for redactLine; lower is the line
@@ -441,17 +951,22 @@ func lineMayHoldSecret(lower []byte) bool {
 			}
 		}
 	}
-	return false
+	return mayHoldURLCredentials(lower) || mayHoldToolPassword(lower) || mayHoldAuditCommand(lower)
+}
+
+func mayHoldURLCredentials(line []byte) bool {
+	return bytes.IndexByte(line, '@') >= 0 && bytes.Contains(line, []byte("://"))
 }
 
 // keyWordsBeforeColon and keyWordsBeforeEquals are the lowercase words that
 // sensitiveKeyRe must see right before ":" and assignmentRe right before "="
 // (spaces/tabs allowed in between), each also with a trailing "s" because
-// both regexes accept the plural. wordBefore uses them as a fast exact
-// prefilter, so the regexes only run on lines that can match.
+// both regexes accept the plural. wordBefore uses them as a fast prefilter,
+// so the regexes only run on lines that can match ("key" stands for every
+// name that ends in it).
 var (
-	keyWordsBeforeColon  = splitWords("password passwd passphrase pwd pass token secret secret_id secret-id secretid secret_key secret-key secretkey api_key api-key apikey auth authtok credential private_key private-key privatekey access_key access-key accesskey signing_key signing-key signingkey")
-	keyWordsBeforeEquals = splitWords("password passwd passphrase secret secret_id secret-id secretid secret_key secret-key secretkey token authtok api_key api-key apikey access_key access-key accesskey private_key private-key privatekey signing_key signing-key signingkey credential _pass _pwd pgpass")
+	keyWordsBeforeColon  = splitWords("password passwd passphrase pwd pass token secret secret_id secret-id secretid role_id role-id roleid auth authtok credential key")
+	keyWordsBeforeEquals = splitWords("password passwd passphrase secret secret_id secret-id secretid role_id role-id roleid token authtok credential _pass _pwd pgpass sshpass key")
 )
 
 // splitWords returns the words of s, each also with a trailing "s".
@@ -493,51 +1008,71 @@ func wordBefore(lower []byte, sep byte, words [][]byte, skipQuote bool) bool {
 }
 
 // quotedKeyWords holds a lowercase literal from every credential word of the
-// quoted-key patterns ("key" covers api_key, private-key, access_key, ...).
+// quoted-key patterns ("key" covers api_key, private-key, access_key, ...,
+// "role" role_id).
 var quotedKeyWords = [][]byte{
-	[]byte("pass"), []byte("pwd"), []byte("token"), []byte("secret"), []byte("auth"), []byte("credential"), []byte("key"),
+	[]byte("pass"), []byte("pwd"), []byte("token"), []byte("secret"), []byte("auth"), []byte("credential"), []byte("key"), []byte("role"),
 }
 
-// hasQuotedCredentialKey is the exact prefilter for the quoted-key patterns:
+// hasQuotedCredentialKey is the prefilter for the quoted-key patterns:
 // jsonSensitiveValueRe, jsonUnclosedValueRe and the array patterns take the
-// double quote as quote, jsonSingleQuotedValueRe the single quote. lower
-// (ASCII-lowercased) must hold a key of [\w.-] bytes between two quote
-// characters that contains a credential word and is followed, after optional
-// whitespace, by a colon. Content with foldsToASCII letters must skip it.
-func hasQuotedCredentialKey(lower []byte, quote byte) bool {
+// double quote as quote, jsonSingleQuotedValueRe the single quote. b must hold
+// a jsonKeyName between two quote characters, followed, after optional
+// whitespace, by a colon.
+func hasQuotedCredentialKey(b []byte, quote byte) bool {
 	off := 0
 	for {
-		i := bytes.IndexByte(lower[off:], ':')
+		i := bytes.IndexByte(b[off:], ':')
 		if i < 0 {
 			return false
 		}
-		j := off + i
-		off = j + 1
-		for j > 0 && isRegexpSpace(lower[j-1]) {
-			j--
-		}
-		if j == 0 || lower[j-1] != quote {
-			continue
-		}
-		end := j - 1
-		s := end
-		for s > 0 && isKeyByte(lower[s-1]) {
-			s--
-		}
-		if s == 0 || lower[s-1] != quote {
-			continue
-		}
-		for _, w := range quotedKeyWords {
-			if bytes.Contains(lower[s:end], w) {
-				return true
-			}
+		off += i + 1
+		if name := quotedKeyBefore(b, off-1, quote); hasCredentialHint(name) && credentialNameRe.Match(name) {
+			return true
 		}
 	}
 }
 
-// isKeyByte reports whether c is in [\w.-] (lowercase input).
+// quotedKeyBefore returns the key name in quotes that ends right before the
+// colon at b[colon], after optional whitespace, or nil.
+func quotedKeyBefore(b []byte, colon int, quote byte) []byte {
+	end := colon
+	for end > 0 && isRegexpSpace(b[end-1]) {
+		end--
+	}
+	if end == 0 || b[end-1] != quote {
+		return nil
+	}
+	end--
+	start := end
+	for start > 0 && isKeyByte(b[start-1]) {
+		start--
+	}
+	if start == 0 || b[start-1] != quote {
+		return nil
+	}
+	return b[start:end]
+}
+
+// hasCredentialHint reports whether a key name can match one of the name
+// patterns: it holds one of quotedKeyWords, or a non-ASCII letter that may
+// fold to a letter of one (foldsToASCII).
+func hasCredentialHint(name []byte) bool {
+	if len(name) == 0 {
+		return false
+	}
+	lower := asciiLower(name)
+	for _, w := range quotedKeyWords {
+		if bytes.Contains(lower, w) {
+			return true
+		}
+	}
+	return foldsToASCII(name)
+}
+
+// isKeyByte reports whether c is in [\w.-] or part of a non-ASCII letter.
 func isKeyByte(c byte) bool {
-	return 'a' <= c && c <= 'z' || '0' <= c && c <= '9' || c == '_' || c == '.' || c == '-'
+	return 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || '0' <= c && c <= '9' || c == '_' || c == '.' || c == '-' || c >= 0x80
 }
 
 // isRegexpSpace reports whether c is in RE2's \s class ([\t\n\f\r ]).
@@ -566,9 +1101,9 @@ func asciiLower(b []byte) []byte {
 	return out
 }
 
-// redactLine applies the per-line passes: the YAML/text key pass (not for
-// JSON documents, where it would cut structure), the quoted-key passes
-// (JSON, Python dict and escaped JSON inside text) and the value passes.
+// redactLine applies the per-line passes: audit records, the YAML/text key
+// pass (not for JSON documents, where it would cut structure), the quoted-key
+// passes (JSON, Python dict and escaped JSON inside text) and the value passes.
 // Each pattern runs only if the line has the literal it cannot match without
 // (lower is the original line with ASCII letters lowercased); the result is
 // the same as running redactSensitiveValues and the key passes on every line.
@@ -576,11 +1111,19 @@ func asciiLower(b []byte) []byte {
 func redactLine(line, lower []byte, isJSONDoc, filtered bool) []byte {
 	has := func(s string) bool { return !filtered || bytes.Contains(lower, []byte(s)) }
 	hasByte := func(c byte) bool { return !filtered || bytes.IndexByte(lower, c) >= 0 }
+	if !filtered || mayHoldAuditCommand(lower) {
+		line = redactAuditLine(line)
+	}
 	if !isJSONDoc && (!filtered || wordBefore(lower, ':', keyWordsBeforeColon, false)) {
 		line = redactSensitiveYAMLLine(line)
 	}
 	if !filtered || hasQuotedCredentialKey(lower, '"') {
+		// The unclosed patterns run first: a closed-pattern match on a cut
+		// value (taking an escaped quote as the end) would hide the rest.
+		line = redactUnclosedTail(line, jsonUnclosedArrayRe, `["[REDACTED]"`)
+		line = redactUnclosedTail(line, jsonUnclosedValueRe, `"[REDACTED]`)
 		line = jsonSensitiveValueRe.ReplaceAll(line, []byte(`$1"[REDACTED]"`))
+		line = jsonSensitiveArrayRe.ReplaceAll(line, []byte(`$1["[REDACTED]"]`))
 	}
 	if has(`\"`) && hasByte(':') {
 		line = jsonEscapedValueRe.ReplaceAll(line, []byte(`${1}[REDACTED]${2}`))
@@ -589,11 +1132,12 @@ func redactLine(line, lower []byte, isJSONDoc, filtered bool) []byte {
 		line = jsonSingleQuotedValueRe.ReplaceAll(line, []byte(`$1'[REDACTED]'`))
 	}
 	if has("authorization") {
-		line = authHeaderRe.ReplaceAll(line, []byte("${1}[REDACTED]"))
+		line = redactAuthHeaders(line)
 	}
 	if has("--") {
 		line = cliFlagRe.ReplaceAll(line, []byte("${1}[REDACTED]"))
 		line = cliFlagQuotedRe.ReplaceAll(line, []byte("${1}[REDACTED]${2}"))
+		line = redactArgvLists(line)
 	}
 	if has("srt") {
 		line = srtTokenRe.ReplaceAll(line, []byte("[REDACTED]"))
@@ -606,6 +1150,12 @@ func redactLine(line, lower []byte, isJSONDoc, filtered bool) []byte {
 	}
 	if has("weka") {
 		line = wekaCLIPasswordRe.ReplaceAll(line, []byte("${1}[REDACTED]"))
+	}
+	if !filtered || mayHoldURLCredentials(line) {
+		line = urlCredentialsRe.ReplaceAll(line, []byte("${1}${2}[REDACTED]@"))
+	}
+	if !filtered || mayHoldToolPassword(lower) {
+		line = redactToolPasswords(line)
 	}
 	return line
 }
@@ -625,22 +1175,33 @@ func isJSONDocument(b []byte) bool {
 	return looksLikeJSON(b) && json.Valid(bytes.TrimLeft(b, " \t\r\n"))
 }
 
-// redactSensitive redacts credentials in collected text. Content that starts
-// with { or [ after whitespace first gets the whole-document JSON pass, the
-// only pass that redacts multi-line arrays (join_secret); it runs whether or
-// not the content parses, so JSON cut short (also inside such an array) or
-// followed by a trailer line is covered too. Then every line
-// that contains a credential hint gets redactLine (without the line-based key
-// pass for a valid JSON document); other lines are copied unchanged, which
-// keeps this fast on large logs. Safe to call on arbitrary command output —
-// content without sensitive keys is returned unchanged.
-func redactSensitive(b []byte) []byte {
+// redactSensitive redacts credentials in collected text. Three passes work
+// across lines: private key blocks, whole JSON values (join_secret is a
+// multi-line array) and name/value pairs. Then every line that contains a
+// credential hint gets redactLine (without the line-based key pass for a valid
+// JSON document); other lines are copied unchanged, which keeps this fast on
+// large logs. Safe to call on arbitrary command output: content without
+// sensitive keys is returned unchanged.
+func redactSensitive(b []byte) []byte { return guardRedaction(b, redactAll) }
+
+// guardRedaction returns redact(b), or a note in place of the content if
+// redact panics: one odd file must not end the whole collection, and its text
+// must not be stored as it is.
+func guardRedaction(b []byte, redact func([]byte) []byte) (out []byte) {
+	defer func() {
+		if r := recover(); r != nil {
+			out = []byte(fmt.Sprintf("[left out: %d bytes, the redaction failed: %v]\n", len(b), r))
+			fmt.Fprintf(os.Stderr, "[WARN]  %s", out)
+			fmt.Fprintf(debugLog, "[WARN]  %s", out)
+		}
+	}()
+	return redact(b)
+}
+
+func redactAll(b []byte) []byte {
 	isJSONDoc := isJSONDocument(b)
+	b = redactNameValuePairs(redactSensitiveJSON(redactPEM(b)))
 	lower := asciiLower(b)
-	if looksLikeJSON(b) && (foldsToASCII(b) || hasQuotedCredentialKey(lower, '"')) {
-		b = redactSensitiveJSON(b)
-		lower = asciiLower(b)
-	}
 	out := make([]byte, 0, len(b)) // grows by append when a line gets longer
 	start := 0
 	for {
@@ -667,22 +1228,30 @@ func redactSensitive(b []byte) []byte {
 	return redactSplitFlagValues(out)
 }
 
+// redactText is redactSensitive for a string.
+func redactText(s string) string { return string(redactSensitive([]byte(s))) }
+
 // bareCredentialFlagRe is a credential-named flag token with no value.
 var bareCredentialFlagRe = regexp.MustCompile(
-	`(?i)^--[a-z0-9_-]*(?:password|passwd|pwd|pass|token|secret|api[-_]?key|auth|credential|private[-_]?key|access[-_]?key|signing[-_]?key)[a-z0-9_-]*$`)
+	`(?i)^` + credentialFlag + `$`)
+
+// quotedElementRe is a line that holds one quoted element of an argument
+// list: "x", in JSON, - "x" in YAML. Group 1 is what stands before it, 2 the
+// element.
+var quotedElementRe = regexp.MustCompile(`^([ \t]*(?:- +)?["'])(.*?)["']?,?[ \t\r]*$`)
 
 // redactSplitFlagValues handles argv printed one element per line, as in
-// kubectl describe Args/Command: a line whose last token is a credential flag
-// without a value ("--api-token") has the next line, which holds the whole
-// value (spaces and quotes included), redacted unless it is another option.
-// All other patterns stay on one line.
+// kubectl describe Args/Command and in JSON and YAML lists: a line whose last
+// token is a credential flag without a value ("--api-token") has the next
+// line, which holds the whole value (spaces and quotes included), redacted
+// unless it is another option. All other patterns stay on one line.
 func redactSplitFlagValues(b []byte) []byte {
 	if !bytes.Contains(b, []byte("--")) {
 		return b
 	}
 	var out []byte
 	last, start := 0, 0 // b[last:] not yet copied to out
-	prevFlag := false
+	var flagLine []byte // the line before, if it ends in such a flag
 	for {
 		end := bytes.IndexByte(b[start:], '\n')
 		if end < 0 {
@@ -691,14 +1260,17 @@ func redactSplitFlagValues(b []byte) []byte {
 			end += start
 		}
 		line := b[start:end]
-		if prevFlag {
-			if red, ok := redactArgValue(line); ok {
+		if flagLine != nil {
+			if red, ok := redactArgValue(flagLine, line); ok {
 				out = append(out, b[last:start]...)
 				out = append(out, red...)
 				last = end
 			}
 		}
-		prevFlag = endsWithBareCredentialFlag(line)
+		flagLine = nil
+		if endsWithBareCredentialFlag(line) {
+			flagLine = line
+		}
 		if end == len(b) {
 			break
 		}
@@ -710,23 +1282,46 @@ func redactSplitFlagValues(b []byte) []byte {
 	return append(out, b[last:]...)
 }
 
+// endsWithBareCredentialFlag reports whether the last token of line, or the
+// quoted list element on it, is a credential flag still waiting for its
+// value. A --no-... flag takes none.
 func endsWithBareCredentialFlag(line []byte) bool {
 	t := bytes.TrimRight(line, " \t\r")
 	tok := t[bytes.LastIndexAny(t, " \t")+1:]
-	return len(tok) > 2 && tok[0] == '-' && tok[1] == '-' && bareCredentialFlagRe.Match(tok)
+	if before := bytes.TrimSpace(t[:len(t)-len(tok)]); len(before) == 0 || string(before) == "-" {
+		tok = bytes.Trim(tok, `"',`)
+	}
+	return bytes.HasPrefix(tok, []byte("--")) && !bytes.HasPrefix(tok, []byte("--no-")) && bareCredentialFlagRe.Match(tok)
 }
 
 // redactArgValue replaces the value on line (everything after the indent,
 // up to trailing whitespace) with [REDACTED] unless the line is empty, an
 // option (-x/--x) or already redacted. An argv element printed on its own
-// line can hold spaces and quotes, so the whole line is the value.
-func redactArgValue(line []byte) ([]byte, bool) {
-	i := 0
-	for i < len(line) && (line[i] == ' ' || line[i] == '\t') {
-		i++
-	}
+// line can hold spaces and quotes, so the whole line is the value. If the
+// flag before it is an element of a JSON or YAML list, so must the value be.
+func redactArgValue(flagLine, line []byte) ([]byte, bool) {
+	i := len(line) - len(bytes.TrimLeft(line, " \t"))
 	j := len(bytes.TrimRight(line, " \t\r"))
-	if j <= i || line[i] == '-' || bytes.HasPrefix(line[i:], []byte("[REDACTED]")) {
+	flag := bytes.TrimSpace(flagLine)
+	elem, item := bytes.CutPrefix(flag, []byte("- "))
+	whole := !bytes.ContainsAny(bytes.TrimSpace(elem), " \t") // the line is just the flag
+	item = item && whole
+	if item {
+		if !bytes.HasPrefix(line[i:], []byte("- ")) {
+			return line, false
+		}
+		i += 2
+	}
+	option := []byte("-")
+	if item || whole && (flag[0] == '"' || flag[0] == '\'') {
+		if m := quotedElementRe.FindSubmatchIndex(line); m != nil {
+			i, j = m[4], m[5]
+			option = []byte("--")
+		} else if !item {
+			return line, false
+		}
+	}
+	if j <= i || bytes.HasPrefix(line[i:], option) || bytes.HasPrefix(line[i:], []byte("[REDACTED]")) {
 		return line, false
 	}
 	out := append(append(append([]byte{}, line[:i]...), "[REDACTED]"...), line[j:]...)
@@ -1238,7 +1833,15 @@ func (a *anonymizer) writeKey(path string) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, data, 0600)
+	f, err := createPrivate(path)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		return err
+	}
+	return f.Close()
 }
 
 // globalAnonymizer is the run-scoped anonymizer applied at every archive write
@@ -1752,7 +2355,7 @@ var defaultCommands = []CommandSpec{
 	// weka_events_major is generated by buildWindowedDefaultCmds with the collection
 	// time window. Do NOT add it here — it needs --start-time matching the window.
 	{Name: "weka_debug_net_peers", Cmd: "weka debug net peers 1"},
-	{Name: "weka_cfgdump", Cmd: "weka local exec -C drives0 -- /weka/cfgdump"}, // raw exec, no -J
+	{Name: "weka_cfgdump", Cmd: "weka local exec -C drives0 -- /weka/cfgdump -S"}, // raw exec, no -J
 	// ── version detail ────────────────────────────────────────────────────────
 	{Name: "weka_version_current", Cmd: "weka version current"},
 	// ── container / host detail ───────────────────────────────────────────────
@@ -2501,8 +3104,10 @@ var blockedPrefixes = []string{
 }
 
 // isBlockedCommand returns (true, reason) if the command matches the denylist.
-// Checks the binary name (base of first word) and full command prefix.
-// Note: does not catch shell tricks such as piping through a blocked binary.
+// Checks the binary name (base of first word) and full command prefix, with
+// any path and spacing.
+// Note: does not catch shell tricks such as piping through a blocked binary or
+// a second command after a separator, nor options before the subcommand.
 func isBlockedCommand(line string) (bool, string) {
 	fields := strings.Fields(line)
 	if len(fields) == 0 {
@@ -2517,6 +3122,7 @@ func isBlockedCommand(line string) (bool, string) {
 	if strings.HasPrefix(bin, "mkfs.") {
 		return true, fmt.Sprintf("%q is not permitted in extra-commands", bin)
 	}
+	line = strings.Join(append([]string{bin}, fields[1:]...), " ")
 	for _, prefix := range blockedPrefixes {
 		if line == prefix || strings.HasPrefix(line, prefix+" ") {
 			return true, fmt.Sprintf("%q is not permitted in extra-commands", prefix)
@@ -2602,6 +3208,7 @@ type FileResult struct {
 	Error     string `json:"error,omitempty"`
 	Skipped   bool   `json:"skipped,omitempty"`
 	SkipNote  string `json:"skip_reason,omitempty"`
+	Note      string `json:"note,omitempty"` // stored, but not exactly as on the host
 }
 
 // HostManifest is written into the archive as collection_manifest.json
@@ -2654,30 +3261,31 @@ var noShellHistory bool
 // discards writes so the functions are safe to call before main initialises it.
 var debugLog io.Writer = io.Discard
 
-func logf(format string, args ...interface{}) {
-	line := fmt.Sprintf(format+"\n", args...)
-	fmt.Fprint(os.Stderr, line)
+// logLine writes one message to the debug log and, if console is set, to
+// stderr. It can hold error text of a command or a remote host, so it is
+// redacted like the bundle.
+func logLine(console bool, msg string) {
+	line := redactText(msg) + "\n"
+	if console {
+		fmt.Fprint(os.Stderr, line)
+	}
 	fmt.Fprint(debugLog, line)
+}
+
+func logf(format string, args ...interface{}) {
+	logLine(true, fmt.Sprintf(format, args...))
 }
 
 func vlogf(format string, args ...interface{}) {
-	line := fmt.Sprintf("[verbose] "+format+"\n", args...)
-	if verbose {
-		fmt.Fprint(os.Stderr, line)
-	}
-	fmt.Fprint(debugLog, line) // always written to log file
+	logLine(verbose, "[verbose] "+fmt.Sprintf(format, args...)) // always written to log file
 }
 
 func warnf(format string, args ...interface{}) {
-	line := fmt.Sprintf("[WARN]  "+format+"\n", args...)
-	fmt.Fprint(os.Stderr, line)
-	fmt.Fprint(debugLog, line)
+	logLine(true, "[WARN]  "+fmt.Sprintf(format, args...))
 }
 
 func errorf(format string, args ...interface{}) {
-	line := fmt.Sprintf("[ERROR] "+format+"\n", args...)
-	fmt.Fprint(os.Stderr, line)
-	fmt.Fprint(debugLog, line)
+	logLine(true, "[ERROR] "+fmt.Sprintf(format, args...))
 }
 
 func phase(name string) {
@@ -2720,9 +3328,10 @@ type cmdOutput struct {
 // If the command failed, "# error: <msg>\n" is added to the header.
 // commandFileContent is the saved file for one command: header lines, then its
 // output. Command output is text, so NUL bytes are removed from the error
-// text and replaced by spaces in the output: the archiver treats a file with a
-// NUL in its first 8 KB as binary and then skips redaction and the
-// anonymizer's IP/MAC passes (WEKA 5.1.50's CLI ends its error text with one).
+// text and replaced by spaces in the output (WEKA 5.1.50's CLI ends its error
+// text with one).
+// JSON output is redacted here, because the archiver no longer sees it as a
+// JSON document once the header is in front.
 func commandFileContent(spec CommandSpec, out []byte, errStr string) []byte {
 	header := "# command: " + spec.Cmd + "\n"
 	if errStr != "" {
@@ -2773,7 +3382,7 @@ func runCommand(spec CommandSpec, timeout time.Duration) (CommandResult, []byte)
 	start := time.Now()
 	result := CommandResult{
 		Name:     spec.Name,
-		Command:  spec.Cmd,
+		Command:  redactText(spec.Cmd),
 		Optional: spec.NodeOptional,
 	}
 
@@ -2798,6 +3407,9 @@ func runCommand(spec CommandSpec, timeout time.Duration) (CommandResult, []byte)
 		} else {
 			result.Error = err.Error()
 		}
+		// Here, because the text goes to the console, the debug log, the
+		// manifest and the header of the output file.
+		result.Error = redactText(result.Error)
 		vlogf("  command %q: exit %d: %s", spec.Name, result.ExitCode, result.Error)
 	} else {
 		vlogf("  command %q: OK (%s, %d bytes)", spec.Name, result.Duration.Round(time.Millisecond), len(out))
@@ -2846,66 +3458,77 @@ func globBase(pattern string) string {
 	return filepath.Dir(pattern[:idx]) + "/"
 }
 
-// prepareFileReader returns the reader, size, and archive destination name to
-// use when adding srcPath to the tar archive.
-//
-// For .gz rotated log files the file is decompressed into a temp file so that
-// the outer gzip archive can compress the plaintext data — individually
-// pre-compressed chunks inside a tar.gz are opaque to the outer compressor and
-// produce no savings. Decompressing first lets gzip work across all log content
-// together, significantly improving the overall compression ratio.
-//
-// On any decompression error the function falls back to the original compressed
-// file so collection always succeeds. The returned cleanup func (if non-nil)
-// must be called after the caller is done reading.
-func prepareFileReader(f *os.File, info os.FileInfo, srcPath, destPath string) (reader io.Reader, size int64, archiveDest string, cleanup func()) {
-	if !strings.HasSuffix(srcPath, ".gz") {
-		// Not gzip — use LimitReader to guard against live-growing files.
-		return io.LimitReader(f, info.Size()), info.Size(), destPath, nil
-	}
+// maxUnpackedLog limits the size of an unpacked .gz, which is held in memory.
+var maxUnpackedLog int64 = 512 << 20
 
-	gz, err := gzip.NewReader(f)
+// compressedLogFormats are recognised by file name or by the first bytes.
+var compressedLogFormats = []struct{ ext, magic string }{
+	{".gz", "\x1f\x8b"},
+	{".xz", "\xfd7zXZ\x00"},
+	{".zst", "\x28\xb5\x2f\xfd"},
+	{".bz2", "BZh91AY&SY"},
+}
+
+// unpackLog returns what to archive for a log file with the given content and
+// archive name. Compressed content cannot be redacted, so a .gz is unpacked
+// (which also lets the bundle compress all logs together) and other formats
+// are left out: then skip says why. note says how content differs from the
+// file. taken means that there is also a file with the name without .gz.
+func unpackLog(data []byte, dest string, taken bool) (content []byte, name, note, skip string) {
+	content, name = data, dest
+	for _, f := range compressedLogFormats {
+		if !bytes.HasPrefix(data, []byte(f.magic)) && (!strings.HasSuffix(dest, f.ext) || isLikelyText(data)) {
+			continue
+		}
+		if f.ext != ".gz" {
+			return nil, dest, "", f.ext + " data is not unpacked and cannot be redacted"
+		}
+		var err error
+		if content, note, err = gunzipLog(data); err != nil {
+			return nil, dest, "", fmt.Sprintf("damaged .gz (%v), nothing could be unpacked", err)
+		}
+		name = strings.TrimSuffix(dest, ".gz")
+		if taken {
+			name += ".unpacked"
+		}
+		break
+	}
+	if n := bytes.Count(content, []byte{0}); n > 0 && isLikelyText(content) {
+		nulNote := fmt.Sprintf("%d NUL bytes in the text, each run stored as one space", n)
+		note = strings.TrimPrefix(note+"; "+nulNote, "; ")
+	}
+	return content, name, note, ""
+}
+
+// gunzipLog unpacks a .gz in memory. Of a damaged or very large one it keeps
+// the start, up to the last complete line: redaction may not recognise a
+// value that is cut.
+func gunzipLog(data []byte) (out []byte, note string, err error) {
+	gz, err := gzip.NewReader(bytes.NewReader(data))
 	if err != nil {
-		// Not a valid gzip stream — fall back to raw copy.
-		_, _ = f.Seek(0, 0)
-		return io.LimitReader(f, info.Size()), info.Size(), destPath, nil
+		return nil, "", err
 	}
-
-	tmp, err := os.CreateTemp("", "wlc-decomp-*")
-	if err != nil {
-		gz.Close()
-		_, _ = f.Seek(0, 0)
-		return io.LimitReader(f, info.Size()), info.Size(), destPath, nil
+	out, err = io.ReadAll(io.LimitReader(gz, maxUnpackedLog+1))
+	switch {
+	case int64(len(out)) > maxUnpackedLog:
+		out = out[:maxUnpackedLog]
+		note = fmt.Sprintf("only the first %d MB of the unpacked .gz are kept", maxUnpackedLog>>20)
+	case err != nil && len(out) == 0:
+		return nil, "", err
+	case err != nil:
+		note = fmt.Sprintf("damaged .gz (%v): only the part that could be unpacked is kept", err)
+	default:
+		return out, "", nil
 	}
-
-	if _, err := io.Copy(tmp, gz); err != nil {
-		gz.Close()
-		tmp.Close()
-		os.Remove(tmp.Name())
-		_, _ = f.Seek(0, 0)
-		return io.LimitReader(f, info.Size()), info.Size(), destPath, nil
+	if i := bytes.LastIndexByte(out, '\n'); i >= 0 {
+		out = out[:i+1]
 	}
-	gz.Close()
-
-	tmpInfo, err := tmp.Stat()
-	if err != nil {
-		tmp.Close()
-		os.Remove(tmp.Name())
-		_, _ = f.Seek(0, 0)
-		return io.LimitReader(f, info.Size()), info.Size(), destPath, nil
-	}
-	_, _ = tmp.Seek(0, 0)
-
-	return tmp, tmpInfo.Size(), strings.TrimSuffix(destPath, ".gz"), func() {
-		tmp.Close()
-		os.Remove(tmp.Name())
-	}
+	return out, note, nil
 }
 
 // collectLogFile adds a single log file to the tar writer.
 // destPath is the full path inside the archive (archiveRoot already included).
-// .gz rotated files are transparently decompressed before archiving so the
-// outer gzip can compress all log content together for a better overall ratio.
+// Compressed files are handled by unpackLog.
 // Returns a FileResult describing success or failure.
 func collectLogFile(tw *tar.Writer, srcPath, destPath string) FileResult {
 	result := FileResult{
@@ -2929,27 +3552,29 @@ func collectLogFile(tw *tar.Writer, srcPath, destPath string) FileResult {
 		return result
 	}
 
-	reader, size, archiveDest, cleanup := prepareFileReader(f, info, srcPath, destPath)
-	if cleanup != nil {
-		defer cleanup()
-	}
-	result.DestPath = archiveDest
-	result.SizeBytes = size
-
-	// Always read log content into memory so credential redaction and (when
-	// --anonymize is set) anonymization can be applied before archiving.
-	// addBytesToArchiveWithMtime skips regex passes on binary content via
-	// isLikelyText, so the in-memory round-trip is safe for all file types.
-	data, readErr := io.ReadAll(reader)
+	// The content is read into memory so that it can be redacted and (with
+	// --anonymize) anonymized. LimitReader guards against live-growing files.
+	data, readErr := io.ReadAll(io.LimitReader(f, info.Size()))
 	if readErr != nil {
 		result.Error = fmt.Sprintf("read: %v", readErr)
 		return result
 	}
-	if err := addBytesToArchiveWithMtime(tw, archiveDest, data, info.ModTime()); err != nil {
+	taken := false
+	if plain, ok := strings.CutSuffix(srcPath, ".gz"); ok {
+		_, err := os.Lstat(plain)
+		taken = err == nil
+	}
+	data, result.DestPath, result.Note, result.SkipNote = unpackLog(data, destPath, taken)
+	if result.SkipNote != "" {
+		result.Skipped = true
+		return result
+	}
+	result.SizeBytes = int64(len(data))
+	if err := addBytesToArchiveWithMtime(tw, result.DestPath, data, info.ModTime()); err != nil {
 		result.Error = fmt.Sprintf("tar write: %v", err)
 		return result
 	}
-	vlogf("  file %s: OK (%d bytes)", srcPath, size)
+	vlogf("  file %s: OK (%d bytes)", srcPath, len(data))
 	return result
 }
 
@@ -2959,12 +3584,7 @@ func addBytesToArchiveWithMtime(tw *tar.Writer, name string, data []byte, mtime 
 	if globalAnonymizer.enabled {
 		name = string(globalAnonymizer.Apply([]byte(name)))
 	}
-	if isLikelyText(data) {
-		data = redactSensitive(data)
-		data = globalAnonymizer.Apply(data)
-	} else {
-		data = globalAnonymizer.ApplyLiteralOnly(data)
-	}
+	data = archiveContent(data)
 	hdr := &tar.Header{
 		Name:    name,
 		Mode:    0644,
@@ -2978,38 +3598,73 @@ func addBytesToArchiveWithMtime(tw *tar.Writer, name string, data []byte, mtime 
 	return err
 }
 
-// isLikelyText returns true when the first 8 KB of b contains no NUL bytes.
-// Used to skip credential redaction and anonymization on binary content
-// (atop.stats files, etc.) — running text-oriented regexes on binary is slow
-// and can corrupt bytes that happen to match by chance (e.g. an IPv4-shaped
-// 4-byte sequence in a binary timestamp).
-func isLikelyText(b []byte) bool {
-	n := len(b)
-	if n > 8192 {
-		n = 8192
+// archiveContent returns data as it is stored in the bundle: text redacted
+// and anonymized, binary data (atop files, trace archives) with only the
+// anonymizer's exact replacements, because the patterns could match and
+// corrupt it. A run of NUL bytes in text becomes one space, so that it cannot
+// separate a credential's name from its value.
+func archiveContent(data []byte) []byte {
+	if !isLikelyText(data) {
+		return globalAnonymizer.ApplyLiteralOnly(data)
 	}
-	return !bytes.Contains(b[:n], []byte{0})
+	if bytes.IndexByte(data, 0) >= 0 {
+		data = squeezeNULs(data)
+	}
+	return globalAnonymizer.Apply(redactSensitive(data))
+}
+
+// squeezeNULs replaces every run of NUL bytes with one space.
+func squeezeNULs(b []byte) []byte {
+	var out []byte
+	for {
+		i := bytes.IndexByte(b, 0)
+		if i < 0 {
+			return append(out, b...)
+		}
+		out = append(append(out, b[:i]...), ' ')
+		b = bytes.TrimLeft(b[i:], "\x00")
+	}
+}
+
+// isLikelyText reports whether b is text. Without NUL bytes near the start it
+// is. With them it still can be, because a log can hold a long run of them
+// after a crash or a rotation: then the first 64 KB of other bytes decide.
+// Text has almost no other control characters; in compressed or binary data 7%
+// or more of the bytes are. Tab to carriage return, backspace, escape (colours)
+// and the group separator (audit records) do occur in text. UTF-16 text (byte
+// order mark at the start) is not changed, so it counts as binary.
+func isLikelyText(b []byte) bool {
+	if bytes.IndexByte(b[:min(len(b), 8<<10)], 0) < 0 {
+		return true
+	}
+	if bytes.HasPrefix(b, []byte("\xff\xfe")) || bytes.HasPrefix(b, []byte("\xfe\xff")) {
+		return false
+	}
+	seen, control := 0, 0
+	for _, c := range b {
+		if c == 0 {
+			continue
+		}
+		if c < 0x20 && (c < '\b' || c > '\r') && c != 0x1b && c != 0x1d || c == 0x7f {
+			control++
+		}
+		if seen++; seen == 64<<10 {
+			break
+		}
+	}
+	return control <= 8 || control*100 <= seen*3
 }
 
 // addBytesToArchive adds in-memory bytes as a file in the tar archive.
-// Text content passes through credential redaction and (when --anonymize is on)
-// the full anonymizer pipeline. Binary content (detected via NUL bytes in the
-// first 8 KB) is passed through the *literal-only* anonymizer pass — exact
-// byte-sequence substitution that is safe on binary; the regex-based IPv4
-// and MAC passes are skipped because they could match incidental byte
-// sequences in binary content. The archive path (name) is always run through
+// The content is redacted and anonymized by archiveContent. The archive path
+// (name) is always run through
 // the full anonymizer when enabled, so directory structure does not leak
 // hostnames or IPs.
 func addBytesToArchive(tw *tar.Writer, name string, data []byte) error {
 	if globalAnonymizer.enabled {
 		name = string(globalAnonymizer.Apply([]byte(name)))
 	}
-	if isLikelyText(data) {
-		data = redactSensitive(data)
-		data = globalAnonymizer.Apply(data)
-	} else {
-		data = globalAnonymizer.ApplyLiteralOnly(data)
-	}
+	data = archiveContent(data)
 	hdr := &tar.Header{
 		Name:    name,
 		Mode:    0644,
@@ -3298,16 +3953,7 @@ func collectProcessSnapshot(tw *tar.Writer, hostRoot string) {
 
 		// /proc/PID/cmdline — NUL-separated argv; empty for kernel threads.
 		if cmdData, err := os.ReadFile(base + "/cmdline"); err == nil && len(cmdData) > 0 {
-			args := strings.Split(strings.TrimRight(string(cmdData), "\x00"), "\x00")
-			var parts []string
-			for _, a := range args {
-				if a != "" {
-					parts = append(parts, a)
-				}
-			}
-			if len(parts) > 0 {
-				snap.Cmdline = strings.Join(parts, " ")
-			}
+			snap.Cmdline = procCmdline(cmdData)
 		}
 		if snap.Cmdline == "" {
 			snap.Cmdline = "[" + snap.Comm + "]" // kernel thread
@@ -3401,6 +4047,14 @@ func collectProcessSnapshot(tw *tar.Writer, hostRoot string) {
 		return
 	}
 	logf("  process_snapshot: collected %d processes", len(snaps))
+}
+
+// procCmdline turns /proc/PID/cmdline into one redacted line. It is redacted
+// here because the snapshot is stored as JSON, where the rule for "name: value"
+// lines does not apply.
+func procCmdline(data []byte) string {
+	args := strings.FieldsFunc(string(data), func(r rune) bool { return r == 0 })
+	return redactText(strings.Join(args, " "))
 }
 
 // ── local collection ──────────────────────────────────────────────────────────
@@ -3738,8 +4392,13 @@ func CollectLocal(tw *tar.Writer, archiveRoot, profile string, from, to time.Tim
 			destPath := filepath.Join(archiveRoot, "hosts", pathHostname, spec.DestDir, relPath)
 			fr := collectLogFile(tw, srcPath, destPath)
 			manifest.Files = append(manifest.Files, fr)
-			if fr.Error != "" {
+			switch {
+			case fr.Error != "":
 				warnf("[%s] file %s: %s", hostname, srcPath, fr.Error)
+			case fr.SkipNote != "":
+				warnf("[%s] file %s not collected: %s", hostname, srcPath, fr.SkipNote)
+			case fr.Note != "":
+				warnf("[%s] file %s: %s", hostname, srcPath, fr.Note)
 			}
 		}
 	}
@@ -4012,7 +4671,11 @@ func exitProcess(code int) {
 func removeOnInterrupt(path string) (done func()) {
 	var finished atomic.Bool
 	addExitCleanup(func() {
-		if !finished.Load() {
+		if finished.Load() {
+			return
+		}
+		// Not a device or pipe given as --output.
+		if fi, err := os.Stat(path); err == nil && fi.Mode().IsRegular() {
 			os.Remove(path)
 		}
 	})
@@ -4550,7 +5213,7 @@ func runTraceExtractor(tw *tar.Writer, archiveRoot, pathHostname string, from, t
 		}
 		res.Reason = runErr.Error()
 		if l := lastNonEmptyLine(string(out)); l != "" {
-			res.Reason += ": " + l
+			res.Reason += ": " + redactText(l)
 		}
 		exitDesc = runErr.Error()
 	}
@@ -4942,7 +5605,7 @@ func collectFromHost(host, displayName, selfPath, profile string, from, to time.
 		os.Remove(tmpPath)
 		if exitErr, ok := runErr.(*exec.ExitError); ok {
 			exitCode := exitErr.ExitCode()
-			errMsg := strings.TrimSpace(stderrBuf.String())
+			errMsg := redactText(strings.TrimSpace(stderrBuf.String()))
 			if exitCode == 124 {
 				result.Err = fmt.Errorf("timed out after %s — collection took too long", sshTimeout)
 			} else if exitCode == 137 {
@@ -5522,20 +6185,7 @@ func uploadBundle(archivePath string, sessionID int64) error {
 		if i, e := os.Stat(absArchive); e == nil {
 			logf("Hard-link not possible (cross-filesystem), copying %d MB to /opt/weka/...", i.Size()/(1024*1024))
 		}
-		if copyErr := func() error {
-			src, err := os.Open(absArchive)
-			if err != nil {
-				return err
-			}
-			defer src.Close()
-			dst, err := os.Create(stagedPath)
-			if err != nil {
-				return err
-			}
-			defer dst.Close()
-			_, err = io.Copy(dst, src)
-			return err
-		}(); copyErr == nil {
+		if copyErr := copyPrivate(absArchive, stagedPath); copyErr == nil {
 			absArchive = stagedPath
 			staged = true
 		} else {
@@ -5882,6 +6532,139 @@ _weka_log_collector() {
 complete -F _weka_log_collector weka-log-collector ./weka-log-collector
 `
 
+// ── output files ──────────────────────────────────────────────────────────────
+
+// createPrivate creates a file that holds collected data: mode 0600, and under
+// sudo owned by the user who ran sudo, so that they can still copy it. An
+// existing regular file is replaced: it can belong to another user, and in
+// /tmp the kernel may refuse to open one like that even for root
+// (fs.protected_regular). A device or pipe given as --output is left as it is,
+// and the target of a symlink keeps its owner.
+func createPrivate(path string) (*os.File, error) {
+	flags := os.O_RDWR | os.O_CREATE | os.O_TRUNC
+	old, err := os.Lstat(path)
+	if os.IsNotExist(err) || err == nil && old.Mode().IsRegular() && os.Remove(path) == nil {
+		flags |= os.O_EXCL
+	}
+	f, err := os.OpenFile(path, flags, 0600)
+	if err != nil {
+		return nil, err
+	}
+	if fi, err := f.Stat(); err != nil || !fi.Mode().IsRegular() {
+		return f, nil
+	}
+	if err := f.Chmod(0600); err != nil {
+		warnf("Could not restrict the access to %s: %v", path, err)
+	}
+	if old != nil && old.Mode()&os.ModeSymlink != 0 {
+		return f, nil
+	}
+	if uid, gid, ok := sudoOwner(os.Geteuid(), os.Getenv("SUDO_UID"), os.Getenv("SUDO_GID")); ok {
+		if err := f.Chown(uid, gid); err != nil {
+			vlogf("Could not change the owner of %s: %v", path, err)
+		}
+	}
+	return f, nil
+}
+
+// copyPrivate copies src to dst, created by createPrivate.
+func copyPrivate(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := createPrivate(dst)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		return err
+	}
+	return out.Close()
+}
+
+// sudoOwner returns the user and group that ran sudo, from the values of
+// SUDO_UID and SUDO_GID. ok is false if we are not root or sudo was not used.
+func sudoOwner(euid int, sudoUID, sudoGID string) (uid, gid int, ok bool) {
+	uid, uidErr := strconv.Atoi(sudoUID)
+	gid, gidErr := strconv.Atoi(sudoGID)
+	if euid != 0 || uidErr != nil || gidErr != nil || uid <= 0 || gid < 0 {
+		return 0, 0, false
+	}
+	return uid, gid, true
+}
+
+// restrictOldFiles sets regular files directly in dirs to mode 0600 if others
+// could access them and returns their number.
+// Links are not followed and owners not changed.
+func restrictOldFiles(dirs ...string) int {
+	changed := 0
+	for _, dir := range dirs {
+		entries, _ := os.ReadDir(dir)
+		for _, e := range entries {
+			info, err := e.Info()
+			if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 == 0 {
+				continue
+			}
+			f, err := os.OpenFile(filepath.Join(dir, e.Name()), os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+			if err != nil {
+				continue
+			}
+			if fi, err := f.Stat(); err == nil && fi.Mode().IsRegular() && f.Chmod(0600) == nil {
+				changed++
+			}
+			f.Close()
+		}
+	}
+	return changed
+}
+
+// restrictOwnFolders runs restrictOldFiles on the tool's own folders if euid
+// is root.
+func restrictOwnFolders(euid int, dirs ...string) {
+	if euid != 0 {
+		return
+	}
+	if n := restrictOldFiles(dirs...); n > 0 {
+		logf("Set %d file(s) from earlier runs in %s to mode 0600", n, strings.Join(dirs, " and "))
+	}
+}
+
+// logOwnerHint prints ownerHint for a bundle that was written and kept.
+func logOwnerHint(path string) {
+	fi, err := os.Stat(path)
+	if err != nil || !fi.Mode().IsRegular() || os.Geteuid() != 0 {
+		return
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		return
+	}
+	loginUID, _ := os.ReadFile("/proc/self/loginuid")
+	if hint := ownerHint(path, st.Uid, strings.TrimSpace(string(loginUID))); hint != "" {
+		logf("%s", hint)
+	}
+}
+
+// ownerHint returns how to make a root-owned bundle readable for the login
+// user, or "" if that is not needed. loginUID is the user who logged in, which
+// "sudo su -" does not change; the kernel gives 4294967295 if it is not known.
+func ownerHint(path string, owner uint32, loginUID string) string {
+	if owner != 0 || loginUID == "0" {
+		return ""
+	}
+	name := "<user>"
+	if loginUID != "" && loginUID != "4294967295" {
+		name = loginUID
+		if u, err := user.LookupId(loginUID); err == nil {
+			name = u.Username
+		}
+	}
+	return fmt.Sprintf("The bundle can only be read by root. To copy it as another user, run first: chown %s %s", name, displayArgs([]string{path}))
+}
+
 // ── archive merging ───────────────────────────────────────────────────────────
 
 // mergeArchive reads a tar.gz from src and re-writes every entry into
@@ -5944,21 +6727,14 @@ func mergeArchive(tw *tar.Writer, src io.Reader, newRoot string) (*HostManifest,
 
 		if transform {
 			// Read entry into memory, apply transforms, rewrite header with
-			// the (possibly changed) size. Text content gets the full pipeline;
-			// binary content gets the literal-only pass (safe substring
-			// substitution of known sensitive values, no regex on binary).
+			// the (possibly changed) size.
 			if !buffered {
 				data, err = io.ReadAll(tr)
 				if err != nil {
 					return nil, fmt.Errorf("tar read entry: %w", err)
 				}
 			}
-			if isLikelyText(data) {
-				data = redactSensitive(data)
-				data = globalAnonymizer.Apply(data)
-			} else {
-				data = globalAnonymizer.ApplyLiteralOnly(data)
-			}
+			data = archiveContent(data)
 			buffered = true
 		}
 
@@ -6232,7 +7008,7 @@ func (k *kubectlRunner) copyFileToPod(ns, pod, localPath, remotePath string) err
 	}
 	defer f.Close()
 
-	remoteCmd := "cat > " + shellQuote(remotePath)
+	remoteCmd := "umask 077; cat > " + shellQuote(remotePath)
 	kcArgs := k.buildKubectlArgs([]string{"exec", "-i", pod, "-n", ns, "--", "sh", "-c", remoteCmd})
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
@@ -6851,7 +7627,18 @@ func collectK8sOptWekaLogs(tw *tar.Writer, kc *kubectlRunner, ns, pod, archiveDi
 		// Preserve directory structure: strip /opt/weka/logs/ prefix and use
 		// the remaining path directly so weka/output.log.1 stays as weka/output.log.1.
 		rel := strings.TrimPrefix(f, logPath+"/")
-		_ = addBytesToArchive(tw, archiveDir+"/"+rel, content)
+		plain, isGz := strings.CutSuffix(f, ".gz")
+		content, dest, note, skip := unpackLog(content, archiveDir+"/"+rel, isGz && slices.Contains(files, plain))
+		if skip != "" {
+			note = "not collected: " + skip
+		}
+		if note != "" {
+			m.Errors = append(m.Errors, fmt.Sprintf("%s/%s: %s: %s", ns, pod, f, note))
+			warnf("k8s: %s/%s: %s: %s", ns, pod, f, note)
+		}
+		if skip == "" {
+			_ = addBytesToArchive(tw, dest, content)
+		}
 	}
 }
 
@@ -7123,12 +7910,16 @@ func runK8sMode(args []string) int {
 
 	logFilePath := filepath.Join(logsDir, fmt.Sprintf("weka-log-collector-k8s-%s.log",
 		time.Now().Format("2006-01-02T15-04-05")))
-	if lf, err := os.OpenFile(logFilePath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644); err == nil {
+	if lf, err := createPrivate(logFilePath); err == nil {
 		debugLog = lf
 		defer lf.Close()
 		fmt.Fprintf(os.Stderr, "Debug log: %s\n", logFilePath)
 	} else {
 		warnf("Cannot open debug log %s: %v", logFilePath, err)
+	}
+
+	if *outputPath == "" {
+		restrictOwnFolders(os.Geteuid(), bundlesDir, logsDir)
 	}
 
 	collectionStart := time.Now()
@@ -7222,7 +8013,7 @@ func runK8sMode(args []string) int {
 	}
 
 	// Open output archive
-	outFile, err := os.Create(outPath)
+	outFile, err := createPrivate(outPath)
 	if err != nil {
 		errorf("Cannot create output file %s: %v", outPath, err)
 		os.Exit(1)
@@ -7293,6 +8084,7 @@ func runK8sMode(args []string) int {
 			logf("Keep this file at your site — it is needed to decode anonymized values when troubleshooting.")
 		}
 	}
+	logOwnerHint(outPath)
 	if uploadFailed {
 		return 1
 	}
@@ -7787,7 +8579,7 @@ func main() {
 		logsDir := filepath.Join(wlcBaseDir, "logs")
 		_ = os.MkdirAll(logsDir, 0755)
 		logPath := filepath.Join(logsDir, fmt.Sprintf("weka-log-collector-%s.log", time.Now().Format("2006-01-02T15-04-05")))
-		if lf, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644); err == nil {
+		if lf, err := createPrivate(logPath); err == nil {
 			debugLog = lf
 			defer lf.Close()
 			fmt.Fprintf(os.Stderr, "Debug log: %s\n", logPath)
@@ -7795,6 +8587,8 @@ func main() {
 			fmt.Fprintf(os.Stderr, "[WARN] could not open debug log %s: %v\n", logPath, err)
 		}
 	}
+
+	restrictOwnFolders(os.Geteuid(), wlcBundlesDir, wlcLogsDir)
 
 	// ── validate profile ──────────────────────────────────────────────────
 	validProfile := false
@@ -7980,6 +8774,12 @@ func main() {
 		} else {
 			keyPath = strings.TrimSuffix(strings.TrimSuffix(outPath, ".tar.gz"), ".tar.xz") + ".anonymization-key.json"
 		}
+	}
+
+	// Runs last, when an uploaded bundle is already removed. A node of a
+	// cluster run has nobody to tell.
+	if !toStdout && !*nodeOnly {
+		defer func() { logOwnerHint(outPath) }()
 	}
 
 	// ── print collection plan ─────────────────────────────────────────────
@@ -8499,7 +9299,7 @@ func uploadFromHost(host, displayName, selfPath, profile string, from, to time.T
 	if err := sshCmd.Run(); err != nil {
 		if exitErr, ok := err.(*exec.ExitError); ok {
 			exitCode := exitErr.ExitCode()
-			errMsg := strings.TrimSpace(stderrBuf.String())
+			errMsg := redactText(strings.TrimSpace(stderrBuf.String()))
 			if exitCode == 124 {
 				return "", fmt.Errorf("timed out after %s — collection/upload took too long", sshTimeout)
 			}
@@ -8617,7 +9417,7 @@ func writeArchive(outPath string, toStdout bool, profile string, from, to time.T
 		outWriter = os.Stdout
 		outDesc = "<stdout>"
 	} else {
-		f, err := os.Create(outPath)
+		f, err := createPrivate(outPath)
 		if err != nil {
 			errorf("Cannot create output file %s: %v", outPath, err)
 			errorf("Tip: check write permissions or use --output /data/weka-logs.tar.gz")
@@ -8695,8 +9495,8 @@ func writeArchive(outPath string, toStdout bool, profile string, from, to time.T
 
 	logf("\nCollection complete → %s", outDesc)
 	logf("  Commands: %d total, %d failed", manifest.TotalCommands+clusterTotal, manifest.FailedCommands+clusterFailed)
-	logf("  Files:    %d collected, %d failed",
-		manifest.CollectedFiles, manifest.FailedFiles)
+	logf("  Files:    %d collected, %d skipped, %d failed",
+		manifest.CollectedFiles, manifest.TotalFiles-manifest.CollectedFiles-manifest.FailedFiles, manifest.FailedFiles)
 	if manifest.Traces != nil {
 		logf("  Traces:   %s", traceResultLine(manifest.Traces))
 	}
@@ -8812,7 +9612,7 @@ func writeMergedArchive(outPath string, toStdout bool, results []HostResult, pro
 		outWriter = os.Stdout
 		outDesc = "<stdout>"
 	} else {
-		f, err := os.Create(outPath)
+		f, err := createPrivate(outPath)
 		if err != nil {
 			errorf("Cannot create output file %s: %v", outPath, err)
 			errorf("Tip: check write permissions or use --output /data/weka-logs.tar.gz")

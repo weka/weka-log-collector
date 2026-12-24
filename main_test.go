@@ -4,6 +4,8 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1045,9 +1047,7 @@ func TestRedactSensitive_CLIValuelessFlagsAndCase(t *testing.T) {
 // line. The fast path must give byte-identical output.
 func refRedactAll(b []byte) []byte {
 	isJSON := isJSONDocument(b)
-	if looksLikeJSON(b) {
-		b = redactSensitiveJSON(b)
-	}
+	b = redactNameValuePairs(redactSensitiveJSON(redactPEM(b)))
 	lines := bytes.Split(b, []byte("\n"))
 	for i, line := range lines {
 		lines[i] = redactLine(line, nil, isJSON, false)
@@ -1085,6 +1085,43 @@ func TestRedactSensitive_PrefilterEquivalence(t *testing.T) {
 		`"to` + "\u212a" + `en"="` + fakePW + `"`,
 		`msg="{\"secret\": \"a\\\"` + fakePW + `\"}"`,
 		"plain line without anything",
+		"Role-ID\t: " + fakePW,
+		"MASTER_DEMO_KEYS =" + fakePW,
+		"x --demo-role-id " + fakePW,
+		"get HTTPS://" + fakePW + "@h/x redis://:" + fakePW + "@h",
+		`log {"demo_role_id": "` + fakePW + `", "x`,
+		`log {"db_password": "` + fakePW,
+		`log {"db_tokens": ["a", "` + fakePW,
+		`log {'masterDemoKey': '` + fakePW + `'} {\"roleId\": \"` + fakePW + `\"}`,
+		"x: -----BEGIN " + "PRIVATE KEY-----\n" + strings.Repeat("Ab1", 20) + "\nplain line",
+		"weka debug smb user bob " + fakePW,
+		"weka driver sign a.k a.c " + fakePW,
+		"weka cloud update b r id " + fakePW,
+		"weka nfs kerberos registration setup-ad s a " + fakePW,
+		"sshpass -p " + fakePW,
+		"pcs host x -p " + fakePW,
+		"ldapsearch -w " + fakePW,
+		"ipmitool -P " + fakePW,
+		"ipmitool user  set password 2 " + fakePW,
+		"curl -sku a:" + fakePW,
+		"curl --proxy-user a:" + fakePW,
+		"net  ads join -U a%" + fakePW,
+		"smbclient -U a%" + fakePW,
+		"mysql -p" + fakePW,
+		"mariadb-dump -p" + fakePW,
+		"aws configure set x.aws_session_token " + fakePW,
+		"echo a:" + fakePW + "|chpasswd",
+		"printf " + fakePW + " | sudo -S ls",
+		strings.Join(auditLines("weka", "user", "login", "admin", fakePW), "\n"),
+		"- name: X_TOKEN\n  value: " + fakePW,
+		`{"name": "X_SECRET", "value": "` + fakePW + `"} {\"name\": \"X_SECRET\", \"value\": \"` + fakePW + `\"}`,
+		`["--demo-token", "` + fakePW + `"] ['--Api-Key','` + fakePW + `']`,
+		"\"--demo-token\",\n\"" + fakePW + "\"",
+		"- --demo-token\n- " + fakePW,
+		"Authorization: Digest a=1, response=" + fakePW,
+		"authorization: SRT " + fakePW,
+		"AUTHORIZATION=" + fakePW + fakePW,
+		strings.Join(auditLines("sh", "-c", "x --tok"+"en "+fakePW), "\n"),
 	}, "\n")
 	// Content starting with { or [ takes the JSON branches of both
 	// functions: a valid document, one cut short, prefixed pod logs, dmesg.
@@ -1097,6 +1134,7 @@ func TestRedactSensitive_PrefilterEquivalence(t *testing.T) {
 		"{\"msg\": \"{\\\"x\\\": 1}\", \"db_pwd\": \"" + fakePW + "\", \"credential\": \"" + fakePW + "\"}\n",
 		"{\n  \"to\u212aens\": [\n    \"" + fakePW + "\"\n  ]\n}\n",
 		"{\"other\": \"ok\", \"password\": \"abc\\\"def" + fakePW,
+		"{\n  \"roleId\": \"" + fakePW + "\",\n  \"password\": {\"hash\": \"" + fakePW + "\"},\n  \"proxy\": \"http://u:" + fakePW + "@h\"\n}\n",
 	}
 	inputs := [][]byte{src, []byte(strings.ToUpper(string(src))), []byte(extra)}
 	for _, s := range jsonInputs {
@@ -1514,6 +1552,29 @@ func TestHasQuotedCredentialKey_CoversPatterns(t *testing.T) {
 	}
 	if matched < 20 {
 		t.Errorf("only %d lines matched a pattern; the check is too weak", matched)
+	}
+}
+
+// hasCredentialHint gates the name patterns of redactSensitiveJSON.
+func TestHasCredentialHint_CoversNames(t *testing.T) {
+	src, err := os.ReadFile("main_test.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := regexp.MustCompile(`[\w.-]+`).FindAll(append(src, " KEY_PEM demo_keybytes to\u212aen"...), -1)
+	matched := 0
+	for _, name := range names {
+		for _, v := range []string{`"`, `[`, `[1`, `{`, `1`} {
+			if isSecretJSON(name, []byte(v)) {
+				matched++
+				if !hasCredentialHint(name) {
+					t.Errorf("gate false but %q with a value %s is a secret", name, v)
+				}
+			}
+		}
+	}
+	if matched < 100 {
+		t.Errorf("only %d matches; the check is too weak", matched)
 	}
 }
 
@@ -2145,7 +2206,7 @@ func TestClusterContainerResourcesNotRun(t *testing.T) {
 			t.Errorf("%s runs %q", c.Name, c.Cmd)
 		}
 	}
-	for _, line := range []string{"weka cluster container resources 0", "weka cluster host resources 3 -J"} {
+	for _, line := range []string{"weka cluster container resources 0", "weka cluster host resources 3 -J", "weka  cluster container\tresources 0", "/usr/bin/weka cluster container resources 0", "/bin/systemctl stop x"} {
 		if blocked, _ := isBlockedCommand(line); !blocked {
 			t.Errorf("%q accepted as an extra command", line)
 		}
@@ -2169,6 +2230,1353 @@ func TestRemoteUploadCleanupCommand(t *testing.T) {
 		sshUserOverride = user
 		if got := remoteUploadCleanupCommand(); got != want {
 			t.Errorf("%s: got %q, want %q", user, got, want)
+		}
+	}
+}
+
+// cfgdump always runs with -S, and there is no other form to fall back to.
+func TestCfgdumpOption(t *testing.T) {
+	found := false
+	specs := append(buildClusterWideCmds(ProfileAll, time.Time{}, time.Time{}), defaultCommands...)
+	for _, c := range append(specs, systemCommands...) {
+		if strings.Contains(c.Cmd, "cfgdump") {
+			found = true
+			if !strings.HasSuffix(c.Cmd, "/weka/cfgdump -S") {
+				t.Errorf("%s runs %q", c.Name, c.Cmd)
+			}
+		}
+	}
+	if !found {
+		t.Error("no cfgdump command found")
+	}
+}
+
+// JSON output is redacted as a document although the saved file starts with
+// header lines, and the body still parses.
+func TestCommandFileContent_JSONBody(t *testing.T) {
+	spec := CommandSpec{Name: "x", Cmd: "weka demo dump -S"}
+	body := "{\n  \"name\": \"c1\",\n  \"demo_secret\": [\n    \"" + fakePW + "\",\n    \"b\"\n  ],\n  \"sizes\": [\n    1,\n    2\n  ]\n}\n"
+	for _, errStr := range []string{"", "exit status 1", "line one\nline two"} {
+		got := redactSensitive(commandFileContent(spec, []byte(body), errStr))
+		if bytes.Contains(got, []byte(fakePW)) {
+			t.Errorf("error %q: array under the header not redacted:\n%s", errStr, got)
+		}
+		doc := got[bytes.IndexByte(got, '{'):]
+		if !json.Valid(doc) || !bytes.Contains(doc, []byte("\"sizes\": [\n    1,\n    2\n  ]")) {
+			t.Errorf("error %q: body changed:\n%s", errStr, got)
+		}
+		if !bytes.HasPrefix(got, []byte("# command: weka demo dump -S\n")) {
+			t.Errorf("error %q: header changed:\n%s", errStr, got)
+		}
+	}
+}
+
+// A --no-... flag takes no value, so the next line is not one.
+func TestRedactSplitFlagValues_NegatedFlag(t *testing.T) {
+	for _, in := range []string{
+		"# command: demo dump --no-secrets\n{\n  \"a\": 1\n}\n",
+		"10:00:01 h sudo: COMMAND=/usr/bin/demo --no-auth\n10:00:02 h kernel: ok\n",
+	} {
+		if got := string(redactSensitive([]byte(in))); got != in {
+			t.Errorf("changed:\n%s\nto:\n%s", in, got)
+		}
+	}
+	if got := string(redactSensitive([]byte("--note-token\n" + fakePW + "\n"))); strings.Contains(got, fakePW) {
+		t.Errorf("value after a credential flag not redacted: %q", got)
+	}
+}
+
+// Invented key material: a marker inside every planted string, one fixed
+// number inside every planted number array.
+const (
+	fakeKeyText = "FakeKeyMaterial0"
+	fakeKeyNum  = "211"
+)
+
+func fakeKeyNums(n int) string {
+	return "[\n      " + strings.Repeat(fakeKeyNum+",\n      ", n-1) + fakeKeyNum + "\n    ]"
+}
+
+// fakePEM is a key block built from parts, with nl as its line break.
+func fakePEM(kind, nl string) string {
+	body := strings.Repeat(fakeKeyText, 4) + nl
+	return "-----BEGIN " + kind + " KEY-----" + nl + body + body + fakeKeyText + "==" + nl + "-----END " + kind + " KEY-----" + nl
+}
+
+// fakeDump is a config dump with invented secret names in every JSON shape
+// and harmless names next to them.
+func fakeDump() string {
+	return `{
+  "demoAuth": {"tokenTimeout": 31536000, "demoAuthOn": true},
+  "a": {"privateDemoEdKey": "` + fakePEM("PRIVATE", `\n`) + `", "privateDemoKey": "` + fakeKeyText + `"},
+  "b": {"masterDemoKeyBytes": ` + fakeKeyNums(32) + `, "demo_secret": ` + fakeKeyNums(8) + `},
+  "c": {"publicKey": "keep1", "publicDemoKey": [1, 2, 3], "keyId": 7, "masterKeyName": "keep2", "namespace": "keep3"},
+  "d": {"proxy": "http://user:` + fakeKeyText + `@proxy.example:3128", "baseUrl": "https://keep4.example/x"},
+  "e": {"roleId": "` + fakeKeyText + `", "masterDemoKey": {"iv": ` + fakeKeyNums(12) + `, "note": "brace } and \" in ` + fakeKeyText + `", "data": {"x": ` + fakeKeyNums(20) + `}}},
+  "f": {"wrappedDemoKey": ` + fakeKeyNums(64) + `, "demoSealKey": ` + fakeKeyNums(32) + `},
+  "nodes": {"NodeId<1>": {"slots": [1, 2, 3], "nested": [[1, 2], [3, 4]], "hostname": "keep5"}},
+  "g": {"password": {"cycle": 1, "hash": "` + fakeKeyText + `"}, "demoPassword": 90211447},
+  "h": {"authThings": [{"a": [1, 2]}, {"b": "` + fakeKeyText + `"}], "masterKey": null, "private_key": "", "demoKeys": ["keep6"]},
+  "tail": "keep7"
+}
+`
+}
+
+func checkNoFakeKey(t *testing.T, name, got string) {
+	t.Helper()
+	for _, l := range strings.Split(got, "\n") {
+		if strings.Contains(l, fakeKeyText) || strings.Contains(l, fakeKeyNum) {
+			t.Errorf("%s: not redacted: %.150q", name, l)
+			return
+		}
+	}
+}
+
+func TestRedactSensitive_WholeJSONValues(t *testing.T) {
+	dump := fakeDump()
+	if !json.Valid([]byte(dump)) {
+		t.Fatal("bad fixture")
+	}
+	file := func(body, errStr string) string {
+		return string(redactSensitive(commandFileContent(CommandSpec{Cmd: "weka demo dump"}, []byte(body), errStr)))
+	}
+	for name, got := range map[string]string{
+		"plain":        string(redactSensitive([]byte(dump))),
+		"command file": file(dump, "line one\nline two"),
+		"after text":   string(redactSensitive([]byte("WARNING: slow\n" + dump))),
+	} {
+		checkNoFakeKey(t, name, got)
+		if !json.Valid([]byte(got[strings.IndexByte(got, '{'):])) {
+			t.Errorf("%s: no longer valid JSON:\n%s", name, got)
+		}
+		for _, keep := range []string{
+			"keep1", "keep2", "keep3", "keep4", "keep5", "keep6", "keep7", "proxy.example:3128",
+			`"tokenTimeout": 31536000, "demoAuthOn": true`, `"publicDemoKey": [1, 2, 3], "keyId": 7`,
+			`"slots": [1, 2, 3], "nested": [[1, 2], [3, 4]]`, `"masterKey": null`,
+		} {
+			if !strings.Contains(got, keep) {
+				t.Errorf("%s: lost %s", name, keep)
+			}
+		}
+	}
+	// Output cut short at any point.
+	for n := 1; n < len(dump); n += 7 {
+		checkNoFakeKey(t, fmt.Sprintf("cut at %d", n), file(dump[:n], "timed out"))
+		if t.Failed() {
+			return
+		}
+	}
+}
+
+// One broken or cut value in a log must not take the lines after it along.
+func TestRedactSensitive_BrokenValueKeepsLaterLines(t *testing.T) {
+	const lines = 1000
+	for name, c := range map[string]struct{ head, line string }{
+		"dmesg, object":        {"[ 1.0] boot\n[ 2.0] app: {\"password\": {\"user\": \"x\"\n", "[ 123.4] keep this line\n"},
+		"pod prefix, string":   {"[pod/a/b] start\n[pod/a/b] {\"password\": \"" + fakePW + "\n", "[pod/a/b] keep this line\n"},
+		"pod prefix, array":    {"[pod/a/b] start\n[pod/a/b] cfg \"password\": [\n", "[pod/a/b] keep this line\n"},
+		"pod prefix, key":      {"[pod/a/b] start\n[pod/a/b] {\"masterKey\": \"" + fakePW + "\n", "[pod/a/b] keep this line\n"},
+		"syslog, array":        {"Dec 1 start\nx {\"password\": [\n", "Dec 1 keep this line\n"},
+		"command file, array":  {"# command: journalctl\n[pod] {\"demo_secret\": [1,\n", "[ 123.4] keep this line\n"},
+		"JSON lines, object":   {"{\"password\": {\"a\": 1\n", "{\"msg\": \"keep this line\"}\n"},
+		"JSON lines, array":    {"{\"secrets\": [\n", "{\"msg\": \"keep this line\"}\n"},
+		"line ends at colon":   {"Dec 1 app: missing field \"password\":\n", "{\"msg\": \"keep this line\"}\n"},
+		"colon, then a date":   {"Dec 1 app: missing field \"password\":\n", "2026-12-01 keep this line\n"},
+		"numbers after array":  {"[pod/a/b] \"demoKey\": [1, 2\n", "[1, 2] keep this line\n"},
+		"key block, no end":    {"x -----BEGIN " + "PRIVATE KEY-----\n", "Dec 1 keep this line\n"},
+		"key block, one line":  {"-----BEGIN " + "PRIVATE KEY-----\n" + fakePW + strings.Repeat("A", 40) + "\n", "Dec 1 keep this line\n"},
+		"key block names":      {"grep -----BEGIN " + "PRIVATE KEY----- a\n", "Dec 1 keep this line\n"},
+		"key block in a value": {"{\"a\": \"-----BEGIN " + "PRIVATE KEY-----\\nabcd\n", "{\"msg\": \"keep this line\"}\n"},
+	} {
+		got := string(redactSensitive([]byte(c.head + strings.Repeat(c.line, lines))))
+		if n := strings.Count(got, strings.TrimSpace(c.line)); n != lines {
+			t.Errorf("%s: %d of %d later lines kept", name, n, lines)
+		}
+		if strings.Contains(name, "string") || strings.Contains(name, "key") {
+			if strings.Contains(got, "\""+fakePW) {
+				t.Errorf("%s: cut value not redacted: %.200q", name, got)
+			}
+		}
+	}
+}
+
+// The elements of a pretty-printed value that is broken or cut inside a log
+// are redacted, up to the first line that is no part of it.
+func TestRedactSensitive_BrokenValueElements(t *testing.T) {
+	pretty := "{\n  \"demo_secret\": [\n    \"" + fakePW + "\",\n    \"" + fakePW + "\""
+	nested := "{\n  \"masterKey\": {\n    \"iv\": [\n      1,\n      2\n    ],\n    \"data\": {\n      \"x\": \"" + fakePW + "\""
+	for name, in := range map[string]string{
+		"text after it":      pretty + "\nerror: closed, keep\n",
+		"string cut":         strings.TrimSuffix(pretty, "\"") + "\nerror: closed, keep\n",
+		"trailing comma":     pretty + ",\n  ],\n  \"x\": \"keep\"\n}\n",
+		"quote missing":      pretty + ",\n    " + fakePW + "\",\n    \"" + fakePW + "\"\n  ],\n  \"x\": \"keep\"\n}\n",
+		"stray character":    pretty + " ;\n    \"" + fakePW + "\"\n  ],\n  \"x\": \"keep\"\n}\n",
+		"no indent":          strings.ReplaceAll(pretty, "  ", "") + "\r\nerror: closed, keep\n",
+		"nested, text after": nested + "\nerror: closed, keep\n",
+		"on the key's line":  "app: {\"password\":{\"cycle\":1,\"hash\":\"" + fakePW + "\nkeep\n",
+		"numbers":            strings.ReplaceAll(pretty, "\""+fakePW+"\"", fakeKeyNum) + ",\nTerminated, keep\n",
+	} {
+		got := string(redactSensitive([]byte(in)))
+		checkNoFakeKey(t, name, got)
+		if strings.Contains(got, fakePW) || !strings.Contains(got, "keep") {
+			t.Errorf("%s: %q", name, got)
+		}
+		if again := string(redactSensitive([]byte(got))); again != got {
+			t.Errorf("%s: second pass changed %q to %q", name, got, again)
+		}
+	}
+}
+
+// Many open values that all break at the same place take linear time.
+func TestRedactSensitive_ManyOpenValues(t *testing.T) {
+	run := func(n int) time.Duration { // best of three
+		in := []byte(strings.Repeat("{\"password\":", n) + " x \"password\": \"" + fakePW + "\"")
+		best := time.Hour
+		for i := 0; i < 3; i++ {
+			start := time.Now()
+			if got := redactSensitive(in); bytes.Contains(got, []byte(fakePW)) {
+				t.Error("value after them not redacted")
+			}
+			best = min(best, time.Since(start))
+		}
+		return best
+	}
+	if small, large := run(2000), run(8000); large > 9*small { // 4 is linear, 16 quadratic
+		t.Errorf("2000 took %v, 8000 took %v", small, large)
+	}
+	// A complete value inside a broken one is still found.
+	in := []byte("{\"secrets\": [\n{\"a\": 1, \"demo_secret\": [[1],\n[" + fakeKeyNum + "]]}\nkeep\n")
+	if got := string(redactSensitive(in)); strings.Contains(got, fakeKeyNum) || !strings.Contains(got, "keep") {
+		t.Errorf("complete value: %q", got)
+	}
+}
+
+func TestRedactPEM(t *testing.T) {
+	long := strings.Repeat(fakeKeyText, 4)
+	begin := "-----BEGIN " + "RSA PRIVATE KEY-----"
+	end := "-----END " + "RSA PRIVATE KEY-----"
+	one := strings.TrimSuffix(fakePEM("PRIVATE", `\n`), `\n`)
+	for name, in := range map[string]string{
+		"id after END":      begin + "\n" + long + "\n" + end + " id=" + strings.Repeat("0a", 32) + "\nkeep\n",
+		"path after END":    begin + "\n" + long + "\n" + end + " /" + strings.Repeat("demo/", 10) + "\nkeep\n",
+		"word after END":    "keep\n" + begin + "\n" + long + "\n" + end + " app",
+		"END twice":         begin + "\n" + long + "\n" + end + " a\n" + end + " b\nkeep\n",
+		"three on one line": `[{"key": "` + one + `"}, {"key": "` + one + `"}, {"key": "` + one + `"}, "keep"]` + "\n",
+		"two, log prefix":   "h x: " + one + " and " + one + " keep\nkeep\n",
+		"two, cert between": `{"a": "` + one + `", "b": "` + strings.ReplaceAll(one, "PRIVATE KEY", "CERTIFICATE")[:27] + `", "c": "` + one + `", "d": "keep"}` + "\n",
+
+		"block":         "a\n" + fakePEM("RSA PRIVATE", "\n") + "keep\n",
+		"CRLF":          "a\r\n" + fakePEM("PRIVATE", "\r\n") + "keep\r\n",
+		"escaped":       `{"x": "` + fakePEM("EC PRIVATE", `\n`) + `", "y": "keep"}`,
+		"twice escaped": `{"x": "{\"y\": \"` + fakePEM("PRIVATE", `\\n`) + `\"}", "z": "keep"}`,
+		"yaml":          "  tls.key: |\n    " + strings.ReplaceAll(fakePEM("PRIVATE", "\n"), "\n", "\n    ") + "\nkeep: 1\n",
+		"log prefix":    "Dec 1 h x: " + strings.ReplaceAll(fakePEM("PRIVATE", "\n"), "\n", "\nDec 1 h x: ") + "keep\n",
+		"with spaces":   "KEY='" + fakePEM("PRIVATE", " ") + "' keep",
+		"two blocks":    fakePEM("PRIVATE", "\n") + fakePEM("OPENSSH PRIVATE", "\n") + "keep\n",
+
+		"cut block":         begin + "\n" + long + "\n" + long + "\nerror: timed out, keep\n",
+		"cut in a line":     "keep\n" + begin + "\n" + long + "\n" + fakeKeyText[:8] + fakeKeyText + "\n",
+		"cut at the end":    "keep\n" + begin + "\n" + long + "\n" + fakeKeyText,
+		"cut in first line": "keep " + begin + "\nh x: " + fakeKeyText,
+		"cut yaml":          "    " + begin + "\n    " + long + "\n    " + long + "\nkeep: 1\n",
+		"cut, log prefix":   "h x: " + begin + "\nh x: " + long + "\nh x: " + long + "\nh x: keep\n",
+		"cut, escaped":      `{"keep": 1, "x": "` + begin + `\n` + long + `\n` + long + `\`,
+		"cut, closed value": `{"x": "` + begin + `\n` + long + `\n` + long + `", "y": "keep"}`,
+		"cut, then block":   begin + "\n" + long + "\n" + fakePEM("PRIVATE", "\n") + "keep\n",
+	} {
+		got := string(redactSensitive([]byte(in)))
+		checkNoFakeKey(t, name, got)
+		if !strings.Contains(got, "keep") {
+			t.Errorf("%s: other text lost: %q", name, got)
+		}
+		if json.Valid([]byte(in)) && !json.Valid([]byte(got)) {
+			t.Errorf("%s: no longer valid JSON: %q", name, got)
+		}
+		if again := string(redactSensitive([]byte(got))); again != got {
+			t.Errorf("%s: second pass changed %q to %q", name, got, again)
+		}
+	}
+	// Quotes, prefixes and colours around the body lines.
+	for name, wrap := range map[string][2]string{
+		"JSON list":      {"  \"", "\",\n"},
+		"flat JSON list": {"\"", "\","},
+		"Python list":    {"'", "\\n', "},
+		"JSON log":       {"{\"log\":\"", "\\n\",\"stream\":\"keep\"}\n"},
+		"grep":           {"/etc/demo.pem:", "\n"},
+		"grep -n":        {"12:", "\n"},
+		"colour":         {"\x1b[32m", "\x1b[0m\n"},
+		"table":          {"| ", " |\n"},
+		"C string":       {"\"", "\\n\"\n"},
+	} {
+		var in string
+		for _, l := range strings.Split(strings.TrimSpace(fakePEM("PRIVATE", "\n")), "\n") {
+			in += wrap[0] + l + wrap[1]
+		}
+		got := string(redactSensitive([]byte(in + "keep\n")))
+		checkNoFakeKey(t, name, got)
+		if !strings.Contains(got, "keep") || strings.Count(got, wrap[0]) != strings.Count(in, wrap[0]) {
+			t.Errorf("%s: other text lost: %q", name, got)
+		}
+		if again := string(redactSensitive([]byte(got))); again != got {
+			t.Errorf("%s: second pass changed %q to %q", name, got, again)
+		}
+	}
+	for _, nl := range []string{"#012", `\012`} {
+		checkNoFakeKey(t, "syslog, no end", string(redactSensitive([]byte("h x: "+begin+nl+long+nl+long+nl+"y"))))
+	}
+	// Text of others between the lines of a block stays.
+	mixed := strings.ReplaceAll(fakePEM("PRIVATE", "\n"), "\n", "\nDec 1 h kernel: keep this.\n")
+	if got := string(redactSensitive([]byte(mixed))); strings.Contains(got, fakeKeyText) || strings.Count(got, "keep this") != strings.Count(mixed, "keep this") {
+		t.Errorf("mixed block:\n%s", got)
+	}
+	for _, in := range []string{
+		begin + " and\nsome text\nkeep\n" + strings.Replace(begin, "BEGIN", "END", 1) + " in a script\n",
+		"{\n  \"a\": \"" + begin + "\",\n  \"b\": \"" + strings.Replace(begin, "BEGIN", "END", 1) + "\"\n}\n",
+		strings.ReplaceAll(fakePEM("PUBLIC", "\n"), fakeKeyText, "MIIabcdefghijklm"),
+		strings.ReplaceAll(fakePEM("PRIVATE", "\n"), "PRIVATE KEY", "CERTIFICATE"),
+		"no " + begin + " found in /etc/demo\nok\nnext line\n",
+	} {
+		if got := string(redactSensitive([]byte(in))); got != in {
+			t.Errorf("changed:\n%s\nto:\n%s", in, got)
+		}
+	}
+}
+
+func TestRedactSensitive_URLCredentials(t *testing.T) {
+	for in, want := range map[string]string{
+		"proxy http://user:" + fakePW + "@192.0.2.1:3128/":          "proxy http://[REDACTED]@192.0.2.1:3128/",
+		"https://" + fakePW + "@get.example/v1/install":             "https://[REDACTED]@get.example/v1/install",
+		`{"u": "HTTPS://u:` + fakePW + `@[2001:db8::1]:443/x"}`:     `{"u": "HTTPS://[REDACTED]@[2001:db8::1]:443/x"}`,
+		"redis://:" + fakePW + "@h:6379 smb://u:a@" + fakePW + "@h": "redis://[REDACTED]@h:6379 smb://[REDACTED]@h",
+		"git+https://" + fakePW + "@git.example/x.git":              "git+https://[REDACTED]@git.example/x.git",
+	} {
+		got := string(redactSensitive([]byte(in)))
+		if got != want {
+			t.Errorf("got  %q\nwant %q", got, want)
+		}
+		if again := string(redactSensitive([]byte(got))); again != got {
+			t.Errorf("second pass changed %q to %q", got, again)
+		}
+	}
+	for _, in := range []string{
+		"ssh://git@git.example/x", "ssh://ubuntu@192.0.2.1:22", "tcp://192.0.2.1:14000", "https://api.example/a?mail=a@b.example",
+		"mail a@b.example, see https://x.example/y@z", "http://[2001:db8::1]:80/ and a@b.example",
+	} {
+		if got := string(redactSensitive([]byte(in))); got != in {
+			t.Errorf("changed %q to %q", in, got)
+		}
+	}
+}
+
+// The names that are secrets only at their end, in the other text forms.
+func TestRedactSensitive_AnchoredNames(t *testing.T) {
+	for _, in := range []string{
+		"roleId: " + fakePW, "  demo_role_id : " + fakePW, "masterDemoKey: " + fakePW, "private-demo-key: " + fakePW, "wrappedKeys: " + fakePW,
+		"DEMO_ROLE_ID=" + fakePW, "master_key = " + fakePW, `export PRIVATE_DEMO_KEY="` + fakePW + `"`,
+		"x --role-id " + fakePW, "x --demo-role-id='" + fakePW + "'", "--role-id\n" + fakePW,
+		"log {'roleId': '" + fakePW + "'}", `log {\"roleId\": \"` + fakePW + `\"}`, `log {"masterDemoKey": "a\q` + fakePW + `"}`,
+	} {
+		if got := string(redactSensitive([]byte(in))); strings.Contains(got, fakePW) {
+			t.Errorf("not redacted: %q", got)
+		}
+	}
+	for _, in := range []string{
+		"publicKey: x", "keyId: x", "masterKeyName: x", "namespace: x", "tokenTimeout: 30", "role: COMPUTE", "nodes: 5", "sort_key=5",
+		"masterKeyName=x", `log {"masterKeyName": "x", "publicKey": "y", "keyId": 1}`, "log {'masterKeyName': 'x'}", "key: value",
+	} {
+		if got := string(redactSensitive([]byte(in))); got != in {
+			t.Errorf("changed %q to %q", in, got)
+		}
+	}
+}
+
+func TestRedactSensitive_WekaCLIPositions(t *testing.T) {
+	for in, want := range map[string]string{
+		"weka nfs kerberos registration setup-ad nfs.demo.example adm " + fakePW + " --force":      "weka nfs kerberos registration setup-ad nfs.demo.example adm [REDACTED] --force",
+		"weka nfs kerberos registration setup-ad nfs.demo.example adm --restart " + fakePW:         "weka nfs kerberos registration setup-ad nfs.demo.example adm --restart [REDACTED]",
+		"weka debug smb user bob " + fakePW:                                                        "weka debug smb user bob [REDACTED]",
+		"weka driver sign /root/a.key /root/a.crt " + fakePW + " --hash sha256":                    "weka driver sign /root/a.key /root/a.crt [REDACTED] --hash sha256",
+		"weka driver sign --pack /root/a.key /root/a.crt '" + fakePW + "'":                         "weka driver sign --pack /root/a.key /root/a.crt [REDACTED]",
+		"weka cloud update bucket-1 eu-west-1 DEMOID " + fakePW + " --proxy http://192.0.2.1:3128": "weka cloud update bucket-1 eu-west-1 DEMOID [REDACTED] --proxy http://192.0.2.1:3128",
+		// Inside a JSON string or a quoted script.
+		`{"cmd":"weka user login admin \"a b` + fakePW + `\"","pid":1}`:                                 `{"cmd":"weka user login admin [REDACTED]","pid":1}`,
+		`{"cmd":"weka driver sign k c \"` + fakePW + `\" --hash x","pid":1}`:                            `{"cmd":"weka driver sign k c [REDACTED] --hash x","pid":1}`,
+		`bash -c "weka user login admin \"` + fakePW + `\""`:                                            `bash -c "weka user login admin [REDACTED]"`,
+		`{"log":"{\"cmd\":\"weka user login admin \\\"` + fakePW + `\\\"\",\"pid\":1}"}`:                `{"log":"{\"cmd\":\"weka user login admin [REDACTED]\",\"pid\":1}"}`,
+		`{"log":"{\"cmd\":\"weka driver sign k c a\\\\b` + fakePW + `\",\"pid\":1}"}`:                   `{"log":"{\"cmd\":\"weka driver sign k c [REDACTED]\",\"pid\":1}"}`,
+		`{"x":"{\"log\":\"{\\\"cmd\\\":\\\"weka driver sign k c ` + fakePW + `\\\",\\\"pid\\\":1}\"}"}`: `{"x":"{\"log\":\"{\\\"cmd\\\":\\\"weka driver sign k c [REDACTED]\\\",\\\"pid\\\":1}\"}"}`,
+		`{"x":"{\"log\":\"{\\\"cmd\\\":\\\"x --role-id ` + fakePW + `\\\",\\\"pid\\\":1}\"}"}`:          `{"x":"{\"log\":\"{\\\"cmd\\\":\\\"x --role-id [REDACTED]\\\",\\\"pid\\\":1}\"}"}`,
+	} {
+		if got := string(redactSensitive([]byte(in))); got != want {
+			t.Errorf("got  %q\nwant %q", got, want)
+		} else if json.Valid([]byte(in)) && !json.Valid([]byte(got)) {
+			t.Errorf("no longer valid JSON: %q", got)
+		}
+	}
+	for _, in := range []string{
+		"weka nfs kerberos registration setup-ad nfs.demo.example adm --base-ou OU=Demo",
+		"weka debug smb user bob --json",
+		"weka driver sign /root/a.key /root/a.crt --version 5.1.0 --hash sha256",
+		"weka cloud update --help", "weka cloud status", "weka smb share update 1 --encryption desired",
+	} {
+		if got := string(redactSensitive([]byte(in))); got != in {
+			t.Errorf("changed %q to %q", in, got)
+		}
+	}
+}
+
+func TestRedactSensitive_ToolOptions(t *testing.T) {
+	for in, want := range map[string]string{
+		"sshpass -p " + fakePW + " ssh -p 22 root@h":                                 "sshpass -p [REDACTED] ssh -p 22 root@h",
+		"sudo /usr/bin/sshpass -v -p'" + fakePW + " x' scp a h:":                     "sudo /usr/bin/sshpass -v -p'[REDACTED]' scp a h:",
+		"sshpass -p" + fakePW + " ssh h":                                             "sshpass -p[REDACTED] ssh h",
+		"Failed running command: sudo pcs host auth -u demo -p " + fakePW + " h1 h2": "Failed running command: sudo pcs host auth -u demo -p [REDACTED] h1 h2",
+		"pcs host auth h1 h2 -u demo -p \"" + fakePW + "\"":                          "pcs host auth h1 h2 -u demo -p \"[REDACTED]\"",
+		"ldapsearch -LLL -H ldap://d -D 'u@d' -w '" + fakePW + "' '(a=b)'":           "ldapsearch -LLL -H ldap://d -D 'u@d' -w '[REDACTED]' '(a=b)'",
+		"ldapwhoami -x -w '" + fakePW + "' -D \"cn=a;b\"":                            "ldapwhoami -x -w '[REDACTED]' -D \"cn=a;b\"",
+		"ldapsearch '(&(a=b)(c=d))' -w" + fakePW:                                     "ldapsearch '(&(a=b)(c=d))' -w[REDACTED]",
+		"ldapsearch -w '" + fakePW:                                                   "ldapsearch -w [REDACTED]",
+		"ipmitool -I lanplus -H 192.0.2.9 -U adm -P " + fakePW + " power status":     "ipmitool -I lanplus -H 192.0.2.9 -U adm -P [REDACTED] power status",
+		"ipmitool user set password 2 " + fakePW:                                     "ipmitool user set password 2 [REDACTED]",
+		"curl -sku adm:" + fakePW + " https://192.0.2.9/x":                           "curl -sku [REDACTED] https://192.0.2.9/x",
+		"curl 'https://h/x?a=1&b=2' -uadm:" + fakePW:                                 "curl 'https://h/x?a=1&b=2' -u[REDACTED]",
+		"curl --user \"adm:" + fakePW + "\" https://h":                               "curl --user \"[REDACTED]\" https://h",
+		"curl -k -u adm:'" + fakePW + " #1' https://h":                               "curl -k -u [REDACTED] https://h",
+		`{"cmd": "curl -u adm:\"` + fakePW + `\" h", "x": 1}`:                        `{"cmd": "curl -u [REDACTED] h", "x": 1}`,
+		"['ssh h mysql -p" + fakePW + "', 'keep']":                                   "['ssh h mysql -p[REDACTED]', 'keep']",
+		`{"cmd":"mysql -p` + fakePW + `","x":"y"}`:                                   `{"cmd":"mysql -p[REDACTED]","x":"y"}`,
+		"curl -x h:3128 --proxy-user adm:" + fakePW + " https://h":                   "curl -x h:3128 --proxy-user [REDACTED] https://h",
+		"mysql -u root -p" + fakePW + " -P 3306 db":                                  "mysql -u root -p[REDACTED] -P 3306 db",
+		"mysqldump -h 192.0.2.1 -p'" + fakePW + "' db":                               "mysqldump -h 192.0.2.1 -p'[REDACTED]' db",
+		"aws configure set aws_secret_access_key " + fakePW:                          "aws configure set aws_secret_access_key [REDACTED]",
+		"aws configure set profile.x.aws_session_token " + fakePW + " --x y":         "aws configure set profile.x.aws_session_token [REDACTED] --x y",
+		"echo \"demo:" + fakePW + "\" | sudo chpasswd":                               "echo [REDACTED] | sudo chpasswd",
+		`{"cmd": "echo \"demo:` + fakePW + `\" | chpasswd", "x": 1}`:                 `{"cmd": "echo [REDACTED] | chpasswd", "x": 1}`,
+		"echo -n ', " + fakePW + "' | adcli join":                                    "echo -n [REDACTED] | adcli join",
+		"echo demo \"x " + fakePW + "\" | chpasswd":                                  "echo [REDACTED] | chpasswd",
+		"echo demo:" + fakePW + "|chpasswd -e":                                       "echo [REDACTED]|chpasswd -e",
+		"bash -c echo " + fakePW + " | adcli join -U adm --stdin-password":           "bash -c echo [REDACTED] | adcli join -U adm --stdin-password",
+		"net ads join -U \"adm%" + fakePW + "\"":                                     "net ads join -U \"[REDACTED]\"",
+		"smbclient //h/s -U adm%" + fakePW + " -c ls":                                "smbclient //h/s -U [REDACTED] -c ls",
+		// Inside a string of a log or JSON line.
+		`{"cmd": "sshpass -p ` + fakePW + `", "x": 1}`:                   `{"cmd": "sshpass -p [REDACTED]", "x": 1}`,
+		`{"cmd": "sh -c \"sshpass -p ` + fakePW + `\"", "x": 1}`:         `{"cmd": "sh -c \"sshpass -p [REDACTED]\"", "x": 1}`,
+		`{"cmd": "curl -u \"a:` + fakePW + `\" h", "x": 1}`:              `{"cmd": "curl -u \"[REDACTED]\" h", "x": 1}`,
+		`run ['/usr/bin/ldapsearch', '-x', '-w', '` + fakePW + `', 'b']`: `run ['/usr/bin/ldapsearch', '-x', '-w', '[REDACTED]', 'b']`,
+		`run ["sshpass", "-p", "` + fakePW + `", "ssh"]`:                 `run ["sshpass", "-p", "[REDACTED]", "ssh"]`,
+		`{"args":["sshpass","-p","` + fakePW + `","ssh"]}`:               `{"args":["sshpass","-p","[REDACTED]","ssh"]}`,
+		`{"args":["curl","-k","-u","a:` + fakePW + `"],"x":"y"}`:         `{"args":["curl","-k","-u","[REDACTED]"],"x":"y"}`,
+		// sudo logs the arguments without quotes.
+		"COMMAND=/usr/bin/curl -k https://192.0.2.1/v1?a=1&b=2&c -u a:" + fakePW: "COMMAND=/usr/bin/curl -k https://192.0.2.1/v1?a=1&b=2&c -u [REDACTED]",
+		"echo a:" + fakePW + " | sudo /usr/sbin/chpasswd":                        "echo [REDACTED] | sudo /usr/sbin/chpasswd",
+		"echo " + fakePW + " | sudo -k -u x -S ls":                               "echo [REDACTED] | sudo -k -u x -S ls",
+		"SSHPASS=" + fakePW + " sshpass -e ssh h":                                "SSHPASS=[REDACTED] sshpass -e ssh h",
+	} {
+		got := string(redactSensitive([]byte(in)))
+		if got != want {
+			t.Errorf("got  %q\nwant %q", got, want)
+		}
+		if again := string(redactSensitive([]byte(got))); again != got {
+			t.Errorf("second pass changed %q to %q", got, again)
+		}
+	}
+	for _, in := range []string{
+		`{"a": "echo start", "b": "keep", "c": "sudo chpasswd < f | chpasswd"}`, `{"a": "echo start\nkeep\nx | passwd"}`, "echo start; x | kinit", "echo | kinit",
+		"pcs status -p", "pcs status | grep -p x", "pcs status; run -p x", "echo x | sudo -u y ls", "SSHPASS= sshpass -e ssh h", "curl -sk https://h/x -o f", "curl --user-agent x https://h", "curl -s h | sort -u f",
+		"mysql -u root -p", "mysql -P 3306 -h h", "ldapsearch -x -W -b dc=x", "sshpass -e ssh -p 22 h", "sshpass -f /root/f ssh h",
+		"ipmitool -I lanplus -H h sel list", "aws configure set region eu-west-1", "aws s3 ls -p x", "ssh -p 22 h", "mkdir -p /etc/ldap/x",
+		"rpcs -p 12", "echo x | grep y", "net ads info", "pcsd[12]: started -p 2224",
+		`cmdline_options=" -c /x/pcs demo.conf -p"`,
+	} {
+		if got := string(redactSensitive([]byte(in))); got != in {
+			t.Errorf("changed %q to %q", in, got)
+		}
+	}
+}
+
+// auditHex is an audit value that holds a space or a control character.
+func auditHex(s string) string { return strings.ToUpper(hex.EncodeToString([]byte(s))) }
+
+// auditLines returns the records that audit writes for one command, in the
+// forms of audit.log, the journal and the kernel log.
+func auditLines(args ...string) []string {
+	execve := fmt.Sprintf("argc=%d", len(args))
+	for i, a := range args {
+		if strings.ContainsAny(a, " \"\n") {
+			execve += fmt.Sprintf(" a%d=%s", i, auditHex(a))
+		} else {
+			execve += fmt.Sprintf(" a%d=%q", i, a)
+		}
+	}
+	title := "proctitle=" + auditHex(strings.Join(args, "\x00"))
+	cmd := `pid=7 uid=0 msg='cwd="/root" cmd=` + auditHex(strings.Join(args, " ")) + ` exe="/usr/bin/sudo" terminal=pts/0 res=success'`
+	return []string{
+		"type=EXECVE msg=audit(1700000000.123:45): " + execve,
+		"Dec 01 10:00:00 h1 audit[77]: EXECVE " + execve,
+		"Dec 01 10:00:00 h1 kernel: audit: type=1309 audit(1700000000.123:45): " + execve,
+		"type=PROCTITLE msg=audit(1700000000.123:45): " + title,
+		"Dec 01 10:00:00 h1 audit: PROCTITLE " + title,
+		"[   12.3] audit: type=1327 audit(1700000000.123:45): " + title,
+		"type=USER_CMD msg=audit(1700000000.123:46): " + cmd,
+		"Dec 01 10:00:00 h1 audit[77]: USER_CMD " + cmd,
+	}
+}
+
+func TestRedactAuditLine(t *testing.T) {
+	leaks := func(s string) bool {
+		return strings.Contains(s, fakePW) || strings.Contains(strings.ToUpper(s), auditHex(fakePW))
+	}
+	for _, args := range [][]string{
+		{"weka", "user", "login", "admin", fakePW},
+		{"weka", "cluster", "create", "h1", "--admin-password", fakePW, "--x"},
+		{"weka", "cluster", "create", "h1", "--admin-password", "a \"b " + fakePW},
+		{"weka", "cluster", "create", "--join-secret=" + fakePW},
+		{"sshpass", "-p", fakePW, "ssh", "h2"},
+		{"bash", "-c", "export DB_PASSWORD=" + fakePW + "; run"},
+		{"curl", "-H", "Authorization: Bearer " + fakePW, "https://h"},
+		{"curl", "-k", "https://192.0.2.1/v1?a=1&b=2", "-u", "a:" + fakePW},
+		{"curl", "-d", "{\n \"a\": 1\n}", "-u", "a:" + fakePW},
+	} {
+		for _, in := range auditLines(args...) {
+			got := string(redactSensitive([]byte(in)))
+			if leaks(got) {
+				t.Errorf("value left: %q", got)
+			}
+			head := in[:strings.IndexAny(in, "=")]
+			if !strings.HasPrefix(got, head) || strings.Contains(in, " a0=") && !strings.Contains(got, ` a0="`+args[0]+`"`) || strings.HasSuffix(in, "'") && !strings.HasSuffix(got, ` exe="/usr/bin/sudo" terminal=pts/0 res=success'`) {
+				t.Errorf("lost more than the arguments: %q", got)
+			}
+			if again := string(redactSensitive([]byte(got))); again != got {
+				t.Errorf("second pass changed %q to %q", got, again)
+			}
+		}
+	}
+	// A separator inside an argument does not end the command. (USER_CMD does
+	// not tell where an argument ends.)
+	for _, in := range auditLines("curl", "-H", "Accept: a; b|c", "-u", "a:"+fakePW)[:6] {
+		if got := string(redactSensitive([]byte(in))); leaks(got) {
+			t.Errorf("value left: %q", got)
+		}
+	}
+	// An argument written in parts, or in a second record, cannot be judged.
+	for _, in := range []string{
+		`type=EXECVE msg=audit(1.2:3): argc=3 a0="sh" a1="-c" a2_len=9000 a2[0]=` + auditHex("run "+fakePW[:9]) + " a2[1]=" + auditHex(fakePW),
+		`{"msg": "audit[7]: EXECVE argc=5 a0=\"weka\" a1=\"user\" a2=\"login\" a3=\"admin\" a4=\"` + fakePW + `\"", "x": 1}`,
+		"h1 audit[7]: EXECVE a7=" + auditHex("x "+fakePW) + ` a8="` + fakePW + `"`,
+		`type=EXECVE msg=audit(1.2:3): argc=5 a0="weka" a1="user" a2="login" a3="admin" a4="` + fakePW, // cut
+		"type=PROCTITLE msg=audit(1.2:3): proctitle=" + auditHex("weka\x00user\x00login\x00admin\x00"+fakePW) + "4",
+	} {
+		if got := string(redactSensitive([]byte(in))); leaks(got) || leaks(strings.ReplaceAll(got, " a2[1]=", "")) {
+			t.Errorf("value left: %q", got)
+		}
+	}
+	keep := []string{
+		"type=SYSCALL msg=audit(1.2:3): arch=c000003e syscall=59 success=yes exit=0 a0=55d0c1 a1=55d0c2 a2=55d0c3 a3=8 items=2 comm=\"weka\" exe=\"/usr/bin/weka\" key=\"cmds\"\x1dARCH=x86_64 SYSCALL=execve",
+		"type=PATH msg=audit(1.2:3): item=0 name=\"/usr/bin/weka\" inode=5",
+		`type=PROCTITLE msg=audit(1.2:3): proctitle="weka"`,
+		"h1 augenrules[7]: audit rule -a always,exit -F arch=b64 -S execve -F a1=0x5 -k EXECVE",
+		"type=EXECVE msg=audit(1.2:3): argc=1 a0=" + auditHex("a b"),
+	}
+	keep = append(keep, auditLines("weka", "local", "ps")...)
+	keep = append(keep, auditLines("bash", "-c", "ls -l /opt/weka; weka status")...)
+	keep = append(keep, auditLines("weka", "user", "login", "admin")...)
+	keep = append(keep, auditLines("bash", "-c", "curl -s h | sort -u f; pcs status; run -p x")...)
+	for _, in := range keep {
+		if got := string(redactSensitive([]byte(in))); got != in {
+			t.Errorf("changed %q\nto      %q", in, got)
+		}
+	}
+}
+
+func TestRedactSensitive_NameValuePairs(t *testing.T) {
+	esc := func(s string) string { b, _ := json.Marshal(s); return string(b) }
+	jsonEnv := "{\n  \"env\": [\n    {\n      \"name\": \"DB_PASSWORD\",\n      \"value\": \"a\\\"" + fakePW + "\"\n    },\n    {\n      \"name\": \"MODE\",\n      \"value\": \"keep\"\n    }\n  ]\n}\n"
+	compact := `{"env":[{"name":"API_TOKEN","value":"a\"` + fakePW + `"},{"name":"MODE","value":"keep"},{"name":"X_SECRET","valueFrom":{"k":"keep"}}]}`
+	for name, in := range map[string]string{
+		"JSON":                  jsonEnv,
+		"JSON, compact":         compact,
+		"JSON, escaped":         `{"note": ` + esc(compact) + `}`,
+		"JSON in YAML":          "metadata:\n  last-applied: |\n    " + compact + "\n",
+		"YAML":                  "env:\n- name: DB_PASSWORD\n  value: " + fakePW + " x\n- name: MODE\n  value: keep\n",
+		"YAML, quoted, CR":      "env:\r\n  - name: \"DB_PASSWORD\"\r\n    value: '" + fakePW + "'\r\n  - name: MODE\r\n    value: keep\r\n",
+		"YAML, short names":     "- name: REDIS_AUTH\n  value: " + fakePW + "\n- name: pass\n  value: " + fakePW + "\n- name: PATH\n  value: keep\n",
+		"YAML, more names":      "- name: DBPASS\n  value: " + fakePW + "\n- name: DB_PASSWORD_1\n  value: " + fakePW + "\n- name: PATH\n  value: keep\n",
+		"YAML, block":           "env:\n- name: DB_PASSWORD\n  value: |-\n    " + fakePW + "\n\n    " + fakePW + "\n- name: MODE\n  value: keep\n",
+		"YAML, folded":          "env:\n  - name: DEMO_SECRET\n    value: a b\n      " + fakePW + "\n  - name: MODE\n    value: keep\n",
+		"YAML, pair in a block": "- name: DB_PASSWORD\n  value: |\n    name: X_TOKEN\n    value: " + fakePW + "\n- name: MODE\n  value: keep\n",
+		"YAML, name inside":     "- name: WEKA_ROLE_ID\n  value: " + fakePW + "\nother: keep\n",
+	} {
+		got := string(redactSensitive([]byte(in)))
+		if strings.Contains(got, fakePW) || !strings.Contains(got, "keep") {
+			t.Errorf("%s: %q", name, got)
+		}
+		if strings.Count(got, "\n") != strings.Count(in, "\n") || strings.Count(got, "keep") != strings.Count(in, "keep") {
+			t.Errorf("%s: other lines changed: %q", name, got)
+		}
+		if json.Valid([]byte(in)) && !json.Valid([]byte(got)) {
+			t.Errorf("%s: no longer valid JSON: %q", name, got)
+		}
+		if again := string(redactSensitive([]byte(got))); again != got {
+			t.Errorf("%s: second pass changed %q to %q", name, got, again)
+		}
+	}
+	for n := strings.Index(jsonEnv, fakePW) + 4; n < strings.Index(jsonEnv, fakePW)+len(fakePW); n++ {
+		if got := string(redactSensitive([]byte(jsonEnv[:n]))); strings.Contains(got, fakePW[:4]) {
+			t.Errorf("cut value left: %q", got)
+		}
+	}
+	for _, in := range []string{
+		"- name: DB_PASSWORD\n  valueFrom:\n    secretKeyRef:\n      name: demo\n",
+		"- name: DB_PASSWORD\n  value: \"\"\n- name: DB_TOKEN\n  value:\n- name: x\n",
+		"- name: demo-token\n  mountPath: /x\n  value: keep\n",
+		`{"name": "tokens", "value": 5}, {"name": "X_TOKEN", "value": ""}`,
+		"- name: DB_PASSWORD_FILE\n  value: /run/x\n- name: MAX_API_KEYS_PER_USER\n  value: \"5\"\n",
+		`[{"name": "NO_BYPASS", "value": "5"}, {"name": "AUTHORIZATION_ERROR", "value": "7"}]`,
+		"hostname: demo-token\nvalue: 5\n", "name: token\n\nvalue: 5\n",
+	} {
+		if got := string(redactSensitive([]byte(in))); got != in {
+			t.Errorf("changed %q to %q", in, got)
+		}
+	}
+}
+
+func TestRedactSensitive_ArgumentLists(t *testing.T) {
+	for in, want := range map[string]string{
+		"run ['demo', '--join-token', '" + fakePW + "', 'keep']":         "run ['demo', '--join-token', '[REDACTED]', 'keep']",
+		`{"args":["--api-token","a\"` + fakePW + `","keep"]}`:            `{"args":["--api-token","[REDACTED]","keep"]}`,
+		`{"note":"{\"args\":[\"--api-token\",\"` + fakePW + `\"]}"}`:     `{"note":"{\"args\":[\"--api-token\",\"[REDACTED]\"]}"}`,
+		"[\n  \"--api-token\",\n  \"" + fakePW + "\",\n  \"keep\"\n]\n":  "[\n  \"--api-token\",\n  \"[REDACTED]\",\n  \"keep\"\n]\n",
+		"- run x --api-token\n  " + fakePW + "\n":                        "- run x --api-token\n  [REDACTED]\n",
+		"\"a\" x --api-token\n" + fakePW + "\n":                          "\"a\" x --api-token\n[REDACTED]\n",
+		"[\n  \"--api-token\",\n  \"-" + fakePW + "\"\n]\n":              "[\n  \"--api-token\",\n  \"[REDACTED]\"\n]\n",
+		"args:\n- --api-token\n- " + fakePW + "\n- keep\n":               "args:\n- --api-token\n- [REDACTED]\n- keep\n",
+		"args:\n  - \"--api-token\"\n  - '" + fakePW + " x'\n  - keep\n": "args:\n  - \"--api-token\"\n  - '[REDACTED]'\n  - keep\n",
+	} {
+		got := string(redactSensitive([]byte(in)))
+		if got != want {
+			t.Errorf("got  %q\nwant %q", got, want)
+		}
+		if json.Valid([]byte(in)) && !json.Valid([]byte(got)) {
+			t.Errorf("no longer valid JSON: %q", got)
+		}
+		if again := string(redactSensitive([]byte(got))); again != got {
+			t.Errorf("second pass changed %q to %q", got, again)
+		}
+	}
+	for _, in := range []string{
+		`{"cmd":"x '--api-token',","x":["k"]}`,
+		`["--api-token", "--other", "x"]`, `["--no-secrets", "x"]`, "[\n  \"--api-token\",\n  \"--other\"\n]\n", "[\n  \"--no-secrets\",\n  \"x\"\n]\n",
+		"[\n  \"--api-token\"\n]\n", "args:\n- --api-token\n- --other\n- x\n", "{\n  \"a\": \"--api-token\",\n  \"b\": \"x\"\n}\n",
+		"use \"--api-token\",\nor a file\n", "- --api-token\nnext: x\n",
+	} {
+		if got := string(redactSensitive([]byte(in))); got != in {
+			t.Errorf("changed %q to %q", in, got)
+		}
+	}
+}
+
+func TestRedactSensitive_AuthorizationSchemes(t *testing.T) {
+	digest := "Authorization: Digest username=\"u\", uri=\"/a, b\", qop=auth, response=\"" + fakePW + "\", opaque=\"" + fakePW + "\""
+	for in, want := range map[string]string{
+		"Authorization: DEMO4-HMAC Credential=" + fakePW + "/20260101/x":       "Authorization: DEMO4-HMAC [REDACTED]",
+		"Authorization: API_TOKEN=" + fakePW[:8]:                               "Authorization: API_TOKEN=[REDACTED]",
+		`{"cmd": "curl -H \"Authorization: Bearer ` + fakePW + `\" h"}`:        `{"cmd": "curl -H \"Authorization: Bearer [REDACTED]\" h"}`,
+		`{"cmd": "curl -H \"Authorization: Demo ` + fakePW + fakePW + `\" h"}`: `{"cmd": "curl -H \"Authorization: Demo [REDACTED]\" h"}`,
+		`-H \"Authorization: Bearer \$TOKEN\"`:                                 `-H \"Authorization: Bearer [REDACTED]\"`,
+		"> " + digest:                                                          "> Authorization: Digest [REDACTED]",
+		"-H '" + digest + "' -X GET":                                           "-H 'Authorization: Digest [REDACTED]' -X GET",
+		`{"h": "` + strings.ReplaceAll(digest, `"`, `\"`) + `", "x": 1}`:       `{"h": "Authorization: Digest [REDACTED]", "x": 1}`,
+		digest[:len(digest)-1]:                                                 "Authorization: Digest [REDACTED]",
+		"Proxy-Authorization: digest nonce=" + fakePW + ",nc=1 keep":           "Proxy-Authorization: digest [REDACTED] keep",
+		"curl -H 'Authorization: SRT " + fakePW + "." + fakePW + "' https://h": "curl -H 'Authorization: SRT [REDACTED]' https://h",
+		"Authorization: Demo-1 " + fakePW + fakePW:                             "Authorization: Demo-1 [REDACTED]",
+		"Authorization: " + fakePW + fakePW + "\nkeep":                         "Authorization: [REDACTED]\nkeep",
+	} {
+		got := string(redactSensitive([]byte(in)))
+		if got != want {
+			t.Errorf("got  %q\nwant %q", got, want)
+		}
+		if again := string(redactSensitive([]byte(got))); again != got {
+			t.Errorf("second pass changed %q to %q", got, again)
+		}
+	}
+	for _, in := range []string{
+		"Authorization: Digest", "Authorization: denied for user bob", "authorization: Node,RBAC", "Image digest sha256:ab12 Digest x=1",
+		"Authorization: is described in the security chapter",
+	} {
+		if got := string(redactSensitive([]byte(in))); got != in {
+			t.Errorf("changed %q to %q", in, got)
+		}
+	}
+}
+
+// ── stored log content ───────────────────────────────────────────────────────
+
+// tarEntries returns the entries of a tar as name -> content.
+func tarEntries(t *testing.T, r io.Reader) map[string]string {
+	t.Helper()
+	files := map[string]string{}
+	tr := tar.NewReader(r)
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			return files
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := io.ReadAll(tr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		files[hdr.Name] = string(data)
+	}
+}
+
+// collectOne writes content to a file called name, collects it and returns
+// its manifest entry as JSON and the archive entries.
+func collectOne(t *testing.T, name string, content []byte) (string, map[string]string) {
+	t.Helper()
+	src := filepath.Join(t.TempDir(), name)
+	if err := os.WriteFile(src, content, 0600); err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	res := collectLogFile(tw, src, "d/"+name)
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	entry, err := json.Marshal(res)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(entry), tarEntries(t, &buf)
+}
+
+func gzipped(data []byte) []byte {
+	var buf bytes.Buffer
+	gw := gzip.NewWriter(&buf)
+	_, _ = gw.Write(data)
+	gw.Close()
+	return buf.Bytes()
+}
+
+// demoLog is a log of n lines with a password in every tenth line. The line
+// numbers are hashed so that its .gz does not become tiny.
+func demoLog(n int) []byte {
+	var b bytes.Buffer
+	for i := 0; i < n; i++ {
+		fmt.Fprintf(&b, "Nov  1 10:00:00 h1 app[%d]: id %x\n", i, sha256.Sum256([]byte{byte(i), byte(i >> 8)}))
+		if i%10 == 0 {
+			fmt.Fprintf(&b, "Nov  1 10:00:00 h1 app[%d]: password: %s\n", i, fakePW)
+		}
+	}
+	return b.Bytes()
+}
+
+// fakeSamples is binary data shaped like a performance recording: records of
+// a small header with many zero bytes and a compressed block.
+func fakeSamples() []byte {
+	var b bytes.Buffer
+	for i := 0; i < 20; i++ {
+		b.Write([]byte{0xef, 0xbe, 0xed, 0xfe, 0, 0, 0, 0, byte(i), 0, 0, 0, 1, 0, 0, 0})
+		b.WriteString("h1.example\x00\x00\x00\x00")
+		b.Write(gzipped(demoLog(40 + i)))
+	}
+	return b.Bytes()
+}
+
+// A log with NUL bytes (a hole left by a crash or by log rotation) is text.
+func TestCollectLogFile_NULsInLog(t *testing.T) {
+	log := demoLog(3000)
+	mid := bytes.Index(log[len(log)/2:], []byte("\n")) + len(log)/2 + 1
+	hole := make([]byte, 4096)
+	for name, content := range map[string][]byte{
+		"start":     append(append([]byte{}, hole...), log...),
+		"long hole": append(make([]byte, 300<<10), log...),
+		"middle":    append(append(append([]byte{}, log[:mid]...), hole...), log[mid:]...),
+		"flag":      []byte("run: tool --password\x00" + fakePW + "\x00--verbose\n"),
+		"group sep": bytes.ReplaceAll(append(hole, log...), []byte("id "), []byte("id \x1d")),
+	} {
+		entry, files := collectOne(t, "syslog", content)
+		got, ok := files["d/syslog"]
+		if !ok || strings.Contains(got, fakePW) || !strings.Contains(got, "[REDACTED]") {
+			t.Errorf("%s: not stored redacted (stored=%v)", name, ok)
+		}
+		if strings.Contains(got, "\x00") {
+			t.Errorf("%s: NUL bytes stored", name)
+		}
+		if !strings.Contains(entry, "NUL bytes") {
+			t.Errorf("%s: manifest entry does not name the NULs: %s", name, entry)
+		}
+	}
+	entry, files := collectOne(t, "syslog", hole)
+	if got, ok := files["d/syslog"]; !ok || strings.Contains(got, "\x00") {
+		t.Errorf("only NULs: stored=%v %q, %s", ok, got, entry)
+	}
+}
+
+// A panic while redacting leaves a note, never the text.
+func TestGuardRedaction(t *testing.T) {
+	var got string
+	console, debug := captureOutput(t, func() {
+		got = string(guardRedaction([]byte("pass"+"word: "+fakePW), func(b []byte) []byte { return b[len(b)+1:] }))
+	})
+	if strings.Contains(got+console+debug, fakePW) || !strings.HasPrefix(got, "[left out: ") ||
+		!strings.Contains(console, "the redaction failed") || console != debug {
+		t.Errorf("content %q, console %q, debug log %q", got, console, debug)
+	}
+}
+
+func TestIsLikelyText(t *testing.T) {
+	random := make([]byte, 0, 32*300)
+	for i := 0; i < 300; i++ {
+		sum := sha256.Sum256([]byte{byte(i), byte(i >> 8), 7})
+		random = append(random, sum[:]...)
+	}
+	for name, c := range map[string]struct {
+		data []byte
+		want bool
+	}{
+		"empty":         {nil, true},
+		"log":           {demoLog(100), true},
+		"one control":   {[]byte("a\x01b"), true},
+		"colours":       {[]byte(strings.Repeat("\x1b[31mERR\x1b[0m x\n", 500)), true},
+		"utf-8":         {[]byte(strings.Repeat("température élevée ✓\n", 500)), true},
+		"samples":       {fakeSamples(), false},
+		"gzip":          {gzipped(demoLog(500)), false},
+		"random":        {random, false},
+		"NULs + random": {append(make([]byte, 100<<10), random...), false},
+		"separators":    {[]byte(strings.Repeat("a=1\x01b=2\x01\n", 500)), true},
+		"utf-16":        {[]byte("\xff\xfea\x00b\x00"), false},
+		"mark, no NUL":  {[]byte("\xff\xfepassword: x\n"), true},
+	} {
+		if got := isLikelyText(c.data); got != c.want {
+			t.Errorf("%s: isLikelyText = %v, want %v", name, got, c.want)
+		}
+	}
+}
+
+func TestCollectLogFile_BinaryUnchanged(t *testing.T) {
+	want := fakeSamples()
+	entry, files := collectOne(t, "atop.stats", want)
+	if files["d/atop.stats"] != string(want) {
+		t.Error("binary file changed")
+	}
+	if strings.Contains(entry, "note") {
+		t.Errorf("unexpected note: %s", entry)
+	}
+	if _, files = collectOne(t, "atop.stats.1.gz", gzipped(want)); files["d/atop.stats.1"] != string(want) {
+		t.Error("binary file inside a .gz changed")
+	}
+}
+
+// A .gz is unpacked in memory: no temp file, and TMPDIR does not matter.
+func TestCollectLogFile_Gzip(t *testing.T) {
+	log := demoLog(3000)
+	want := string(redactSensitive(log))
+	t.Setenv("TMPDIR", filepath.Join(t.TempDir(), "missing"))
+	src := filepath.Join(t.TempDir(), "syslog.2.gz")
+	_ = os.WriteFile(src, gzipped(log), 0600)
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	res := collectLogFile(tw, src, "d/syslog.2.gz")
+	tw.Close()
+	files := tarEntries(t, &buf)
+	if len(files) != 1 || files["d/syslog.2"] != want || res.DestPath != "d/syslog.2" || res.Error != "" {
+		t.Errorf("good .gz not stored unpacked and redacted: %+v", res)
+	}
+	// Compressed content under another name.
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+	src = filepath.Join(filepath.Dir(src), "app.log.1")
+	_ = os.WriteFile(src, gzipped(log), 0600)
+	buf.Reset()
+	tw = tar.NewWriter(&buf)
+	collectLogFile(tw, src, "d/app.log.1")
+	tw.Close()
+	if files := tarEntries(t, &buf); files["d/app.log.1"] != want {
+		t.Error("gzip data without the .gz name not stored unpacked and redacted")
+	}
+}
+
+func TestCollectLogFile_DamagedGzip(t *testing.T) {
+	log := demoLog(3000)
+	gz := gzipped(log)
+	entry, files := collectOne(t, "syslog.2.gz", gz[:len(gz)/2])
+	got := files["d/syslog.2"]
+	if len(files) != 1 || len(got) < len(log)/4 || !strings.HasPrefix(string(redactSensitive(log)), got) || !strings.HasSuffix(got, "\n") {
+		t.Errorf("cut .gz: %d entries, %d bytes of %d kept", len(files), len(got), len(log))
+	}
+	if !strings.Contains(entry, "damaged .gz") {
+		t.Errorf("cut .gz: not in the manifest entry: %s", entry)
+	}
+	bad := append([]byte{}, gz...)
+	bad[len(bad)-5] ^= 0xff // checksum
+	if _, files = collectOne(t, "syslog.2.gz", bad); files["d/syslog.2"] != string(redactSensitive(log)) {
+		t.Error("wrong checksum: content not kept")
+	}
+	for name, content := range map[string][]byte{"header": append([]byte("xx"), gz...), "only a header": gz[:12]} {
+		entry, files = collectOne(t, "syslog.2.gz", content)
+		if len(files) != 0 || !strings.Contains(entry, `"skipped":true`) || !strings.Contains(entry, "skip_reason") {
+			t.Errorf("%s: want the file left out with a reason: %d entries, %s", name, len(files), entry)
+		}
+	}
+}
+
+// Text or nothing under the name of a compressed file is stored as it is.
+func TestCollectLogFile_NotCompressed(t *testing.T) {
+	for name, content := range map[string]string{"a.log.2.gz": "password: " + fakePW + "\n", "a.log.1.gz": "", "cut-20260301.xz": ""} {
+		entry, files := collectOne(t, name, []byte(content))
+		if got, ok := files["d/"+name]; !ok || got != string(redactSensitive([]byte(content))) || strings.Contains(entry, "skip") {
+			t.Errorf("%s: stored=%v, %s", name, ok, entry)
+		}
+	}
+}
+
+// The unpacked content of x.gz does not take the name of x if both exist.
+func TestCollectLogFile_GzipNextToOriginal(t *testing.T) {
+	dir := t.TempDir()
+	log := demoLog(3000)
+	gz := gzipped(log)
+	_ = os.WriteFile(filepath.Join(dir, "a.log.1"), log, 0600)
+	_ = os.WriteFile(filepath.Join(dir, "a.log.1.gz"), gz[:len(gz)/2], 0600)
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	collectLogFile(tw, filepath.Join(dir, "a.log.1"), "d/a.log.1")
+	res := collectLogFile(tw, filepath.Join(dir, "a.log.1.gz"), "d/a.log.1.gz")
+	tw.Close()
+	files := tarEntries(t, &buf)
+	if len(files) != 2 || files["d/a.log.1"] != string(redactSensitive(log)) || res.DestPath != "d/a.log.1.unpacked" {
+		t.Errorf("%d entries, a.log.1 has %d bytes of %d, second is %s", len(files), len(files["d/a.log.1"]), len(log), res.DestPath)
+	}
+}
+
+func TestCollectLogFile_GzipLimit(t *testing.T) {
+	defer func(n int64) { maxUnpackedLog = n }(maxUnpackedLog)
+	log := demoLog(3000)
+	maxUnpackedLog = int64(len(log))
+	if entry, files := collectOne(t, "a.log.1.gz", gzipped(log)); files["d/a.log.1"] != string(redactSensitive(log)) || strings.Contains(entry, "note") {
+		t.Errorf("file at the limit was cut: %s", entry)
+	}
+	maxUnpackedLog = 1 << 20
+	entry, files := collectOne(t, "a.log.1.gz", gzipped(bytes.Repeat([]byte("0123456789abcde\n"), 1<<20)))
+	if n := len(files["d/a.log.1"]); n == 0 || n > 1<<20 {
+		t.Errorf("stored %d bytes, limit %d", n, 1<<20)
+	}
+	if !strings.Contains(entry, "first 1 MB") {
+		t.Errorf("cut is not in the manifest entry: %s", entry)
+	}
+}
+
+func TestCollectLogFile_OtherCompression(t *testing.T) {
+	for name, content := range map[string]string{
+		"messages-20260301.xz":  "\xfd7zXZ\x00data",
+		"syslog.log.3.zst":      "\x28\xb5\x2f\xfddata",
+		"messages-20260301.bz2": "BZh91AY&SYdata",
+		"syslog.log.4":          "\xfd7zXZ\x00data",
+	} {
+		entry, files := collectOne(t, name, []byte(content))
+		if len(files) != 0 || !strings.Contains(entry, `"skipped":true`) || !strings.Contains(entry, "cannot be redacted") {
+			t.Errorf("%s: want the file left out with a reason: %d entries, %s", name, len(files), entry)
+		}
+	}
+	for _, name := range []string{"messages-20260301.xz", "syslog.log.3.zst", "messages-20260301.bz2"} {
+		if !isRotatedFile(name) {
+			t.Errorf("%s is not matched against the time window", name)
+		}
+	}
+}
+
+// The merge step with the anonymizer uses the same text test.
+func TestMergeArchive_NULsInLog(t *testing.T) {
+	saved := globalAnonymizer
+	defer func() { globalAnonymizer = saved }()
+	globalAnonymizer = newAnonymizer(true)
+	globalAnonymizer.finalize()
+	var src, out bytes.Buffer
+	gw := gzip.NewWriter(&src)
+	tw := tar.NewWriter(gw)
+	log := append(make([]byte, 4096), []byte("peer 192.0.2.77 password: "+fakePW+"\n")...)
+	_ = tw.WriteHeader(&tar.Header{Name: "old/hosts/h1/system/syslog", Mode: 0644, Size: int64(len(log))})
+	_, _ = tw.Write(log)
+	tw.Close()
+	gw.Close()
+	otw := tar.NewWriter(&out)
+	if _, err := mergeArchive(otw, &src, "new"); err != nil {
+		t.Fatal(err)
+	}
+	otw.Close()
+	for name, got := range tarEntries(t, &out) {
+		if strings.Contains(got, fakePW) || strings.Contains(got, "192.0.2.77") {
+			t.Errorf("%s: not redacted or not anonymized: %q", name, got)
+		}
+	}
+}
+
+func TestCollectK8sOptWekaLogs_CompressedLogs(t *testing.T) {
+	dir := t.TempDir()
+	log := demoLog(200)
+	for name, data := range map[string][]byte{"a.log.1.gz": gzipped(log), "a.log.2.xz": []byte("\xfd7zXZ\x00data"), "a.log": append(make([]byte, 4096), log...), "a.log.gz": gzipped(log)} {
+		_ = os.WriteFile(filepath.Join(dir, name), data, 0600)
+	}
+	script := "#!/bin/sh\nfor a; do last=$a; done\ncase \"$*\" in\n*' find '*) for f in a.log.gz a.log a.log.1.gz a.log.2.xz; do echo /opt/weka/logs/c0/$f; done;;\n*) cat " + dir + "/${last##*/};;\nesac\n"
+	if err := os.WriteFile(filepath.Join(dir, "kubectl"), []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	m := &k8sManifest{}
+	collectK8sOptWekaLogs(tw, &kubectlRunner{timeout: 10 * time.Second}, "ns", "pod", "r", m)
+	tw.Close()
+	files := tarEntries(t, &buf)
+	if want := string(redactSensitive(log)); files["r/c0/a.log.1"] != want || strings.TrimLeft(files["r/c0/a.log"], " ") != want || files["r/c0/a.log.unpacked"] != want || len(files) != 3 {
+		t.Errorf("want a.log and the unpacked a.log.1 and a.log.unpacked, all redacted; got %d entries", len(files))
+	}
+	if !strings.Contains(strings.Join(m.Errors, "\n"), "a.log.2.xz") {
+		t.Errorf("file left out is not in the manifest: %v", m.Errors)
+	}
+	if !strings.Contains(strings.Join(m.Errors, "\n"), "a.log: 4096 NUL bytes") {
+		t.Errorf("NULs are not in the manifest: %v", m.Errors)
+	}
+}
+
+// ── console and debug log ────────────────────────────────────────────────────
+
+// captureOutput returns what f writes to stderr and to the debug log.
+func captureOutput(t *testing.T, f func()) (console, debug string) {
+	t.Helper()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A file as in a real run, because commands log in parallel.
+	log, err := os.Create(filepath.Join(t.TempDir(), "debug.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.Close()
+	oldErr, oldLog := os.Stderr, debugLog
+	os.Stderr, debugLog = w, log
+	done := make(chan string)
+	go func() { b, _ := io.ReadAll(r); done <- string(b) }()
+	func() {
+		defer func() { os.Stderr, debugLog = oldErr, oldLog; w.Close() }()
+		f()
+	}()
+	b, err := os.ReadFile(log.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return <-done, string(b)
+}
+
+func TestLogFunctionsRedact(t *testing.T) {
+	defer func(v bool) { verbose = v }(verbose)
+	verbose = true
+	for name, f := range map[string]func(string, ...interface{}){"logf": logf, "vlogf": vlogf, "warnf": warnf, "errorf": errorf} {
+		console, debug := captureOutput(t, func() { f("[%s] failed: %v\nnext line", "h1", errors.New("bad password: "+fakePW)) })
+		if strings.Contains(console+debug, fakePW) {
+			t.Errorf("%s: password written", name)
+		}
+		if console != debug || !strings.Contains(console, "[h1] failed: bad password: [REDACTED]\nnext line\n") {
+			t.Errorf("%s: got %q and %q", name, console, debug)
+		}
+	}
+}
+
+func TestRunCommand_RedactsError(t *testing.T) {
+	spec := CommandSpec{Name: "x", Cmd: "echo 'login failed, password: " + fakePW + "' >&2; exit 3"}
+	var res CommandResult
+	console, debug := captureOutput(t, func() { res, _ = runCommand(spec, 10*time.Second) })
+	entry, _ := json.Marshal(HostManifest{Commands: []CommandResult{res}})
+	for name, got := range map[string]string{"console": console, "debug log": debug, "manifest": string(entry), "bundle": string(commandFileContent(CommandSpec{}, nil, res.Error))} {
+		if strings.Contains(got, fakePW) {
+			t.Errorf("%s holds the password", name)
+		}
+	}
+	if res.Error != "login failed, password: [REDACTED]" {
+		t.Errorf("error text: %q", res.Error)
+	}
+}
+
+// Redaction at the source must not change the tool's own command lines.
+func TestBuiltinCommandsUnchangedByRedaction(t *testing.T) {
+	specs := append(append([]CommandSpec{}, systemCommands...), defaultCommands...)
+	from := time.Now().Add(-time.Hour)
+	specs = append(append(specs, buildWindowedDefaultCmds(from, time.Now())...), buildProfileCommands(ProfileAll, from, time.Now())...)
+	for _, s := range specs {
+		if got := string(redactSensitive([]byte(s.Cmd))); got != s.Cmd {
+			t.Errorf("%s: %q becomes %q", s.Name, s.Cmd, got)
+		}
+	}
+}
+
+func TestProcCmdline(t *testing.T) {
+	for in, want := range map[string]string{
+		"/usr/bin/tool\x00-v\x00\x00run\x00":                  "/usr/bin/tool -v run",
+		"tool\x00password: " + fakePW + "\x00":                "tool password: [REDACTED]",
+		"tool\x00--password\x00" + fakePW + "\x00-v\x00":      "tool --password [REDACTED] -v",
+		"sh\x00-c\x00login; echo\npassword: " + fakePW + "\n": "sh -c login; echo\npassword: [REDACTED]\n",
+		"": "",
+	} {
+		if got := procCmdline([]byte(in)); got != want {
+			t.Errorf("%q: got %q, want %q", in, got, want)
+		}
+	}
+}
+
+// ── output files ─────────────────────────────────────────────────────────────
+
+func fileMode(t *testing.T, path string) os.FileMode {
+	t.Helper()
+	fi, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fi.Mode()
+}
+
+// stubPath leaves only sh and the given scripts in PATH, so a collection run
+// in a test does not run the real host commands.
+func stubPath(t *testing.T, scripts map[string]string) string {
+	t.Helper()
+	dir := t.TempDir()
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(sh, filepath.Join(dir, "sh")); err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range scripts {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\n"+body), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", dir)
+	return dir
+}
+
+// Bundles, debug logs, keys and staged copies are 0600, whether the file is
+// new or was there with a wider mode.
+func TestOutputFilesArePrivate(t *testing.T) {
+	defer syscall.Umask(syscall.Umask(0022))
+	defer func(w io.Writer) { debugLog = w }(debugLog)
+	stubPath(t, map[string]string{"kubectl": "[ \"$1\" = version ] && echo v1 && exit 0\nexit 1\n"})
+	from := time.Now().Add(-time.Minute)
+	for _, existing := range []bool{false, true} {
+		dir := t.TempDir()
+		path := func(name string) string {
+			p := filepath.Join(dir, name)
+			if existing {
+				_ = os.WriteFile(p, []byte("old"), 0644)
+			}
+			return p
+		}
+		local, merged, k8s, staged, key := path("local.tar.gz"), path("merged.tar.gz"), path("k8s.tar.gz"), path("staged.tar.gz"), path("key.json")
+		captureOutput(t, func() {
+			writeArchive(local, false, ProfileDefault, from, time.Now(), 5*time.Second, 5*time.Second, true, true, nil, nil, nil, "gzip")
+			writeMergedArchive(merged, false, nil, ProfileDefault, from, time.Now(), 5*time.Second, 5*time.Second, true, time.Now(), nil, "gzip")
+			if code := runK8sMode([]string{"--output", k8s, "--cmd-timeout", "5s"}); code != 0 {
+				t.Errorf("k8s run: exit %d", code)
+			}
+		})
+		if err := copyPrivate(local, staged); err != nil {
+			t.Fatal(err)
+		}
+		if err := newAnonymizer(true).writeKey(key); err != nil {
+			t.Fatal(err)
+		}
+		entries, _ := os.ReadDir(dir)
+		if len(entries) != 6 { // the five above and the k8s debug log
+			t.Errorf("existing=%v: %d files, want 6", existing, len(entries))
+		}
+		for _, e := range entries {
+			if mode := fileMode(t, filepath.Join(dir, e.Name())); mode != 0600 {
+				t.Errorf("existing=%v: %s has mode %v", existing, e.Name(), mode)
+			}
+		}
+	}
+}
+
+// A device or a pipe given as --output keeps its mode and is never removed.
+func TestOutputToNonRegularFile(t *testing.T) {
+	exitCleanupsMu.Lock()
+	saved := exitCleanups
+	exitCleanups = nil
+	exitCleanupsMu.Unlock()
+	defer func() {
+		exitCleanupsMu.Lock()
+		exitCleanups = saved
+		exitCleanupsMu.Unlock()
+	}()
+	fifo := filepath.Join(t.TempDir(), "pipe")
+	if err := syscall.Mkfifo(fifo, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(fifo, 0644); err != nil {
+		t.Fatal(err)
+	}
+	f, err := createPrivate(fifo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	removeOnInterrupt(fifo)
+	runExitCleanups()
+	if mode := fileMode(t, fifo); mode != os.ModeNamedPipe|0644 {
+		t.Errorf("pipe changed: %v", mode)
+	}
+	if f, err := createPrivate("/dev/null"); err != nil {
+		t.Errorf("/dev/null: %v", err)
+	} else {
+		f.Close()
+	}
+}
+
+func TestSudoOwner(t *testing.T) {
+	for _, c := range []struct {
+		euid         int
+		uid, gid     string
+		wantU, wantG int
+		ok           bool
+	}{
+		{0, "1000", "1001", 1000, 1001, true},
+		{0, "", "", 0, 0, false},
+		{0, "0", "0", 0, 0, false},
+		{0, "1000", "", 0, 0, false},
+		{0, "x", "1", 0, 0, false},
+		{0, "-1", "-1", 0, 0, false},
+		{1000, "1001", "1001", 0, 0, false}, // not root
+	} {
+		if u, g, ok := sudoOwner(c.euid, c.uid, c.gid); u != c.wantU || g != c.wantG || ok != c.ok {
+			t.Errorf("%+v: got %d %d %v", c, u, g, ok)
+		}
+	}
+}
+
+// An existing file is replaced, not opened: another user may own it or have it
+// open. For root, opening one of another user in /tmp can also be refused.
+func TestCreatePrivate_ReplacesFile(t *testing.T) {
+	dir := t.TempDir()
+	path, other, link := filepath.Join(dir, "a"), filepath.Join(dir, "b"), filepath.Join(dir, "link")
+	_ = os.WriteFile(path, []byte("old"), 0644)
+	_ = os.Link(path, other)
+	_ = os.Symlink(other, link)
+	f, err := createPrivate(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.WriteString("new")
+	f.Close()
+	if got, _ := os.ReadFile(other); string(got) != "old" {
+		t.Errorf("the old file was written to: %q", got)
+	}
+	if f, err = createPrivate(link); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	if fileMode(t, link)&os.ModeSymlink == 0 || fileMode(t, other) != 0600 {
+		t.Error("a symlink given as output is not followed")
+	}
+}
+
+// As root under sudo the files belong to the user who ran sudo.
+func TestCreatePrivate_SudoUser(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("needs root")
+	}
+	t.Setenv("SUDO_UID", "1234")
+	t.Setenv("SUDO_GID", "1235")
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target")
+	_ = os.WriteFile(target, nil, 0600)
+	_ = os.Symlink(target, filepath.Join(dir, "link"))
+	for _, c := range []struct {
+		name     string
+		uid, gid uint32
+	}{{"b.tar.gz", 1234, 1235}, {"b.tar.gz", 1234, 1235}, {"link", 0, 0}} { // the target of a link keeps its owner
+		path := filepath.Join(dir, c.name)
+		f, err := createPrivate(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.Close()
+		fi, _ := os.Stat(path)
+		if st := fi.Sys().(*syscall.Stat_t); st.Uid != c.uid || st.Gid != c.gid || fi.Mode() != 0600 {
+			t.Errorf("%s: owner %d:%d mode %v", c.name, st.Uid, st.Gid, fi.Mode())
+		}
+	}
+	t.Setenv("SUDO_UID", "")
+	path := filepath.Join(dir, "b.tar.gz")
+	f, err := createPrivate(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	if fi, _ := os.Stat(path); fi.Sys().(*syscall.Stat_t).Uid != 0 {
+		t.Error("a file of another user was kept")
+	}
+}
+
+func TestRestrictOldFiles(t *testing.T) {
+	dir, other := t.TempDir(), t.TempDir()
+	target := filepath.Join(other, "target")
+	for path, mode := range map[string]os.FileMode{
+		filepath.Join(dir, "old.tar.gz"): 0644, filepath.Join(dir, "old.log"): 0666, filepath.Join(dir, "ro"): 0400, target: 0644,
+	} {
+		_ = os.WriteFile(path, []byte("x"), 0600)
+		_ = os.Chmod(path, mode)
+	}
+	_ = os.Symlink(target, filepath.Join(dir, "link"))
+	_ = os.Mkdir(filepath.Join(dir, "sub"), 0755)
+	_ = syscall.Mkfifo(filepath.Join(dir, "pipe"), 0644)
+	pipeMode := fileMode(t, filepath.Join(dir, "pipe"))
+
+	if n := restrictOldFiles(dir, filepath.Join(dir, "missing")); n != 2 {
+		t.Errorf("changed %d files, want 2", n)
+	}
+	for name, want := range map[string]os.FileMode{"old.tar.gz": 0600, "old.log": 0600, "ro": 0400, "sub": os.ModeDir | 0755, "pipe": pipeMode} {
+		if got := fileMode(t, filepath.Join(dir, name)); got != want {
+			t.Errorf("%s: mode %v, want %v", name, got, want)
+		}
+	}
+	if got := fileMode(t, target); got != 0644 {
+		t.Errorf("target of the symlink changed: %v", got)
+	}
+
+	old := filepath.Join(dir, "old.log")
+	_ = os.Chmod(old, 0644)
+	restrictOwnFolders(1000, dir)
+	if got := fileMode(t, old); got != 0644 {
+		t.Errorf("changed without root: %v", got)
+	}
+	restrictOwnFolders(0, dir)
+	if got := fileMode(t, old); got != 0600 {
+		t.Errorf("not changed as root: %v", got)
+	}
+}
+
+func TestOwnerHint(t *testing.T) {
+	const unset = "4294967295"
+	for _, c := range []struct {
+		owner    uint32
+		loginUID string
+		want     string
+	}{
+		{0, "1234567", "chown 1234567 /b/x.tar.gz"},
+		{0, unset, "chown <user> /b/x.tar.gz"}, // login not recorded
+		{0, "", "chown <user> /b/x.tar.gz"},
+		{0, "0", ""},          // logged in as root
+		{1000, "1234567", ""}, // given to the sudo user
+		{1000, unset, ""},
+	} {
+		got := ownerHint("/b/x.tar.gz", c.owner, c.loginUID)
+		if (c.want == "") != (got == "") || !strings.Contains(got, c.want) {
+			t.Errorf("owner %d, login %q: got %q, want %q", c.owner, c.loginUID, got, c.want)
 		}
 	}
 }
