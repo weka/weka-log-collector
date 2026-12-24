@@ -4809,3 +4809,173 @@ func TestUploadWithoutSSHAccess(t *testing.T) {
 		t.Errorf("hosts not named: %s", end)
 	}
 }
+
+// fakePod puts a kubectl on PATH (and an ssh that runs its command here) with
+// one pod whose /opt/weka is the folder pod in dir. The calls are logged to the
+// file calls. The shell code in extra runs before each call. The uploader in
+// the pod is done at poll number uploadedAt.
+func fakePod(t *testing.T, uploadedAt int, extra string) (dir string) {
+	t.Helper()
+	dir = t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "pod", "compute0", "support"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	kubectl := `#!/bin/sh
+D='` + dir + `'
+echo "$*" >> $D/calls
+polls=$(grep -c "test -" $D/calls)
+` + extra + `case "$*" in
+version*) echo v1; exit;;
+"get pods -n ns --no-headers"*) echo "c-compute-0 1/1 Running 0 1d"; exit;;
+exec*) ;;
+*) exit 1;;
+esac
+while [ "$1" != -- ]; do shift; done; shift
+echo "Defaulted container \"weka\" out of: weka, logs" >&2
+for a do shift; set -- "$@" "$(printf %s "$a" | sed "s#/opt/weka#$D/pod#g")"; done
+case "$*" in
+"weka cloud status") printf 'url: https://home.example.com\nregistration: registered\n'; exit;;
+find*) "$@" | sed "s#$D/pod#/opt/weka#g"; exit;;
+*"test -"*) if [ $polls -ge ` + strconv.Itoa(uploadedAt) + ` ] && [ ! -e $D/uploaded ]; then
+	mkdir -p $D/pod/compute0/support/.uploaded
+	mv $D/pod/compute0/support/wlc:* $D/pod/compute0/support/.uploaded/
+	touch $D/uploaded
+fi;;
+esac
+"$@"
+`
+	ssh := "#!/bin/sh\nfor a do last=$a; done\nexec sh -c \"$last\"\n"
+	for name, script := range map[string]string{"kubectl": kubectl, "ssh": ssh} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", dir+":/usr/bin:/bin") // no helm of this machine
+	return dir
+}
+
+// podFiles lists what is in the pod besides folders.
+func podFiles(t *testing.T, dir string) (files []string) {
+	t.Helper()
+	err := filepath.WalkDir(filepath.Join(dir, "pod"), func(path string, d os.DirEntry, err error) error {
+		if err == nil && !d.IsDir() {
+			files = append(files, d.Name())
+		}
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return files
+}
+
+// failOn makes the kubectl of fakePod fail for calls that match pattern.
+func failOn(pattern string) string {
+	return "case \"$*\" in " + pattern + ") echo 'error: the server is not reachable' >&2; exit 1;; esac\n"
+}
+
+// Every kubectl call of an upload can fail. The upload counts as done only
+// when the pod says so, and nothing stays in the pod.
+func TestK8sUploadSteps(t *testing.T) {
+	defer func(a, b time.Duration) { k8sUploadPoll, k8sUploadMinWait = a, b }(k8sUploadPoll, k8sUploadMinWait)
+	k8sUploadPoll = 10 * time.Millisecond
+	archive := filepath.Join(t.TempDir(), "b.tar.gz")
+	if err := os.WriteFile(archive, bytes.Repeat([]byte("x"), 100000), 0600); err != nil {
+		t.Fatal(err)
+	}
+	const never = 1 << 30
+	down := "not reachable"
+	for name, c := range map[string]struct {
+		extra      string
+		uploadedAt int
+		jumpHost   string
+		want       string // in the error, "" if the upload works
+		left       string // in the pod
+	}{
+		"works":                     {uploadedAt: 3},
+		"works with a jump host":    {uploadedAt: 3, jumpHost: "h1"},
+		"uploader removes link":     {uploadedAt: never, extra: "[ $polls -ge 3 ] && rm -f $D/pod/compute0/support/wlc:* && touch $D/uploaded\n"},
+		"list pods fails":           {extra: failOn(`"get pods"*`), want: down},
+		"cloud status fails":        {extra: failOn(`*"weka cloud status"`), want: down},
+		"find fails":                {extra: failOn(`*" find "*`), want: down},
+		"copy fails half way":       {extra: `case "$*" in *"cat > "*) head -c 1000 > $D/pod/compute0/b.tar.gz;; esac` + "\n" + failOn(`*"cat > "*`), want: down},
+		"link fails":                {extra: failOn(`*" ln "*`), want: down},
+		"poll fails a few times":    {uploadedAt: 6, extra: "if [ $polls -lt 6 ]; then\n" + failOn(`*"test -"*`) + "fi\n"},
+		"poll always fails":         {extra: failOn(`*"test -"*`), want: down},
+		"never uploaded":            {uploadedAt: never, want: "timed out"},
+		"archive cannot be removed": {uploadedAt: 1, extra: failOn(`*" rm "*`), left: "b.tar.gz"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			k8sUploadMinWait = time.Minute
+			if c.want != "" {
+				k8sUploadMinWait = 2 * time.Second
+			}
+			dir := fakePod(t, c.uploadedAt, c.extra)
+			var err error
+			console, _ := captureOutput(t, func() {
+				err = uploadK8sBundle(&kubectlRunner{timeout: 20 * time.Second, jumpHost: c.jumpHost}, "ns", archive)
+			})
+			if c.want == "" && err != nil || c.want != "" && (err == nil || !strings.Contains(err.Error(), c.want)) {
+				t.Errorf("want error %q, got %v", c.want, err)
+			}
+			if _, statErr := os.Stat(filepath.Join(dir, "uploaded")); (statErr == nil) != (err == nil) {
+				t.Errorf("error is %v, but uploaded: %v", err, statErr == nil)
+			}
+			if left := podFiles(t, dir); c.left == "" && len(left) > 0 {
+				t.Errorf("left in the pod: %q", left)
+			}
+			if c.left != "" && !strings.Contains(console, "/opt/weka/compute0/"+c.left) {
+				t.Errorf("the file left in the pod is not named:\n%s", console)
+			}
+			if t.Failed() {
+				log, _ := os.ReadFile(filepath.Join(dir, "calls"))
+				t.Logf("calls:\n%s", log)
+			}
+		})
+	}
+}
+
+// An interrupted k8s run stops kubectl and leaves no cut bundle here and no
+// archive in the pod. A second Ctrl-C does not cut the cleanup short.
+func TestInterruptedK8sRun(t *testing.T) {
+	for name, c := range map[string]struct {
+		hangs  string // this call never ends, after writing half of the archive
+		during string // interrupt once this call was made
+		bundle bool   // is complete by then
+	}{
+		"collecting": {`"get nodes"*`, "get nodes", false},
+		"copying":    {`*"cat > "*`, "cat > ", true},
+		"waiting":    {"none", "test -", true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := fakePod(t, 1<<30, `case "$*" in `+c.hangs+`)
+	case "$*" in *cat*) f="$*"; f=${f##*/}; head -c 100 > "$D/pod/compute0/${f%\'}";; esac
+	echo $$ > $D/pid; exec sleep 300;;
+esac
+case "$*" in *" rm "*) sleep 1;; esac
+`)
+			bundle, pids := filepath.Join(t.TempDir(), "b.tar.gz"), filepath.Join(dir, "pid")
+			cmd, out := startRun(t, "k8s", "--upload", "--cluster-ns", "ns", "--output", bundle)
+			waitFor(t, c.during, func() bool {
+				log, _ := os.ReadFile(filepath.Join(dir, "calls"))
+				_, err := os.Stat(pids)
+				return strings.Contains(string(log), c.during) && (err == nil || c.hangs == "none")
+			})
+			_ = cmd.Process.Signal(os.Interrupt)
+			time.Sleep(200 * time.Millisecond)
+			_ = cmd.Process.Signal(os.Interrupt)
+			if err := cmd.Wait(); cmd.ProcessState.ExitCode() != 1 {
+				t.Errorf("want exit 1, got %v\n%s", err, out)
+			}
+			if left := podFiles(t, dir); len(left) > 0 {
+				t.Errorf("left in the pod: %q", left)
+			}
+			if _, err := os.Stat(bundle); (err == nil) != c.bundle {
+				t.Errorf("bundle: %v, want it kept: %v", err, c.bundle)
+			}
+			if running := runningPIDs(t, pids); len(running) > 0 {
+				t.Errorf("kubectl still runs: %v", running)
+			}
+		})
+	}
+}

@@ -6631,6 +6631,10 @@ func uploadBundle(archivePath string, sessionID int64) error {
 	return fmt.Errorf("upload failed — no weka uploader processed the file; check 'weka cloud status'")
 }
 
+// k8sUploadPoll is how often the pod is asked if the upload is done, and
+// k8sUploadMinWait how long at least before giving up.
+var k8sUploadPoll, k8sUploadMinWait = 5 * time.Second, 10 * time.Minute
+
 // uploadK8sBundle uploads the collected archive to Weka Home by exec-ing into a
 // compute pod and using the weka uploader daemon that runs inside it.
 //
@@ -6642,6 +6646,8 @@ func uploadBundle(archivePath string, sessionID int64) error {
 //  4. Finds the support directory (e.g. /opt/weka/drives0/support) in the pod.
 //  5. Creates the wlc:<id>:<host>:<file> symlink the uploader expects.
 //  6. Polls until the uploader moves the symlink to .uploaded/ or removes it.
+//
+// Whatever happens, the archive and the symlink are removed from the pod.
 func uploadK8sBundle(kc *kubectlRunner, clusterNS, archivePath string) error {
 	phase("Uploading to Weka Home (via K8s pod)")
 
@@ -6703,10 +6709,20 @@ func uploadK8sBundle(kc *kubectlRunner, clusterNS, archivePath string) error {
 	// 3. Find the support directory inside the pod.
 	findOut, err := kc.execInPod(clusterNS, computePod, "",
 		"find", "/opt/weka", "-maxdepth", "4", "-name", "support", "-type", "d")
-	if err != nil || len(strings.TrimSpace(string(findOut))) == 0 {
+	if err != nil {
+		return fmt.Errorf("find the support directory in pod %s: %w", computePod, err)
+	}
+	supportDir := ""
+	for _, line := range strings.Split(string(findOut), "\n") {
+		// Not the line in which kubectl names the container it has chosen.
+		if line = strings.TrimSpace(line); strings.HasPrefix(line, "/opt/weka/") {
+			supportDir = line
+			break
+		}
+	}
+	if supportDir == "" {
 		return fmt.Errorf("no support directory found in pod %s under /opt/weka", computePod)
 	}
-	supportDir := strings.TrimSpace(strings.SplitN(string(findOut), "\n", 2)[0])
 	logf("  Support dir: %s", supportDir)
 
 	// 4. Stream archive into the pod under /opt/weka/ (one level above support/).
@@ -6722,22 +6738,28 @@ func uploadK8sBundle(kc *kubectlRunner, clusterNS, archivePath string) error {
 	if info != nil {
 		sizeMB = info.Size() / (1024 * 1024)
 	}
-	logf("  Transferring archive (%d MB) to pod...", sizeMB)
-	if err := kc.copyFileToPod(clusterNS, computePod, archivePath, podArchivePath); err != nil {
-		return fmt.Errorf("transfer archive to pod: %w", err)
-	}
-	// Always clean up the copied archive from the pod.
-	defer func() {
-		kc.execInPod(clusterNS, computePod, "", "rm", "-f", podArchivePath) //nolint:errcheck
-	}()
-
-	// 5. Create the wlc symlink in the support directory.
 	sessionID := time.Now().UnixNano()
 	hostname, _ := os.Hostname()
 	linkName := fmt.Sprintf("wlc:%d:%s:%s", sessionID, hostname, filename)
 	linkPath := supportDir + "/" + linkName
 	uploadedPath := supportDir + "/.uploaded/" + linkName
 
+	// Registered before the copy, so that an interrupted one is removed too.
+	cleanup := sync.OnceFunc(func() {
+		if _, err := kc.runIn(context.Background(), time.Minute, nil, "exec", computePod, "-n", clusterNS, "--",
+			"rm", "-f", linkPath, uploadedPath, podArchivePath); err != nil {
+			errorf("Could not remove %s from pod %s/%s, remove it by hand: %v", podArchivePath, clusterNS, computePod, err)
+		}
+	})
+	addExitCleanup(cleanup)
+	defer cleanup()
+
+	logf("  Transferring archive (%d MB) to pod...", sizeMB)
+	if err := kc.copyFileToPod(clusterNS, computePod, archivePath, podArchivePath); err != nil {
+		return fmt.Errorf("transfer archive to pod: %w", err)
+	}
+
+	// 5. Create the wlc symlink in the support directory.
 	if _, err := kc.execInPod(clusterNS, computePod, "", "ln", "-s", podArchivePath, linkPath); err != nil {
 		return fmt.Errorf("create upload symlink in pod: %w", err)
 	}
@@ -6745,23 +6767,22 @@ func uploadK8sBundle(kc *kubectlRunner, clusterNS, archivePath string) error {
 	estMins := sizeMB / 30
 	logf("  Queued %s (%d MB) — waiting for weka uploader (speed varies; ~%d min at 0.5 MB/s)...", filename, sizeMB, estMins)
 
-	// 6. Poll until the uploader daemon signals completion.
-	perDirTimeout := time.Duration(max(600, sizeMB*4)) * time.Second
+	// 6. Poll until the uploader daemon signals completion: it moves the link to
+	// .uploaded/ or removes it. Only the pod's own answer counts, because kubectl
+	// also fails when the API server or the connection does.
+	check := fmt.Sprintf("if test -e %s; then echo UPLOADED; elif test -L %s; then echo WAITING; else echo REMOVED; fi",
+		shellQuote(uploadedPath), shellQuote(linkPath))
+	maxWait := max(k8sUploadMinWait, time.Duration(sizeMB*4)*time.Second)
 	start := time.Now()
 	lastLog := start
-	deadline := start.Add(perDirTimeout)
+	var lastErr error
+	for time.Since(start) < maxWait {
+		time.Sleep(k8sUploadPoll)
 
-	for time.Now().Before(deadline) {
-		time.Sleep(5 * time.Second)
-
-		// .uploaded/<linkName> appears when the uploader finishes.
-		if _, err := kc.execInPod(clusterNS, computePod, "", "test", "-e", uploadedPath); err == nil {
-			logf("  Upload complete (%.0fs)", time.Since(start).Seconds())
-			kc.execInPod(clusterNS, computePod, "", "rm", "-f", uploadedPath) //nolint:errcheck
-			return nil
-		}
-		// Uploader may also simply remove the symlink when done.
-		if _, err := kc.execInPod(clusterNS, computePod, "", "test", "-L", linkPath); err != nil {
+		var out []byte
+		out, lastErr = kc.execInPod(clusterNS, computePod, "", "sh", "-c", check)
+		if answer := strings.Fields(string(out)); lastErr == nil &&
+			(slices.Contains(answer, "UPLOADED") || slices.Contains(answer, "REMOVED")) {
 			logf("  Upload complete (%.0fs)", time.Since(start).Seconds())
 			return nil
 		}
@@ -6771,10 +6792,10 @@ func uploadK8sBundle(kc *kubectlRunner, clusterNS, archivePath string) error {
 			lastLog = time.Now()
 		}
 	}
-
-	// Timed out — clean up the symlink to stop the uploader from picking it up later.
-	kc.execInPod(clusterNS, computePod, "", "rm", "-f", linkPath) //nolint:errcheck
-	return fmt.Errorf("upload timed out after %v — check 'weka cloud status' inside a compute pod", perDirTimeout)
+	if lastErr != nil {
+		return fmt.Errorf("upload not confirmed after %v: %w", maxWait, lastErr)
+	}
+	return fmt.Errorf("upload timed out after %v — check 'weka cloud status' inside a compute pod", maxWait)
 }
 
 // ── bash completion ───────────────────────────────────────────────────────────
@@ -7305,29 +7326,26 @@ func (k *kubectlRunner) run(args ...string) ([]byte, error) {
 var errKubectlTimeout = errors.New("kubectl timed out")
 
 // runTimeout is run with an explicit timeout instead of the runner default.
-func (k *kubectlRunner) runTimeout(timeout time.Duration, args ...string) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+func (k *kubectlRunner) runTimeout(timeout time.Duration, args ...string) (out []byte, err error) {
+	step(func() { out, err = k.runIn(runCtx, timeout, nil, args...) })
+	return out, err
+}
+
+// command returns a command that runs here or on the jump host.
+func (k *kubectlRunner) command(ctx context.Context, binary string, args ...string) *exec.Cmd {
+	if k.jumpHost == "" {
+		return groupCommand(ctx, binary, args...)
+	}
+	return groupCommand(ctx, "ssh", append(sshArgs(), sshTarget(k.jumpHost), binary+" "+shellJoin(args))...)
+}
+
+// runIn runs kubectl until ctx ends or the timeout is over.
+func (k *kubectlRunner) runIn(ctx context.Context, timeout time.Duration, stdin io.Reader, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	kcArgs := k.buildKubectlArgs(args)
-
-	var cmd *exec.Cmd
-	if k.jumpHost != "" {
-		// Serialize kubectl args as a single shell string for SSH transport.
-		parts := make([]string, len(kcArgs))
-		for i, a := range kcArgs {
-			parts[i] = shellQuote(a)
-		}
-		remoteCmd := "kubectl " + strings.Join(parts, " ")
-		sshOpts := append(sshArgs(), sshTarget(k.jumpHost), remoteCmd)
-		cmd = exec.CommandContext(ctx, "ssh", sshOpts...)
-	} else {
-		cmd = exec.CommandContext(ctx, "kubectl", kcArgs...)
-	}
-
-	// A killed kubectl (or ssh to the jump host) can leave a child holding
-	// the output pipe; do not wait for it past the deadline.
-	cmd.WaitDelay = 5 * time.Second
+	cmd := k.command(ctx, "kubectl", k.buildKubectlArgs(args)...)
+	cmd.Stdin = stdin
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		if ctx.Err() == context.DeadlineExceeded {
@@ -7347,24 +7365,10 @@ func (k *kubectlRunner) runLenient(args ...string) []byte {
 
 // runExternal runs an arbitrary binary (not kubectl) locally or via SSH jump host.
 // Used for tools like helm that have their own binary separate from kubectl.
-func (k *kubectlRunner) runExternal(binary string, args ...string) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), k.timeout)
+func (k *kubectlRunner) runExternal(binary string, args ...string) (out []byte, err error) {
+	ctx, cancel := context.WithTimeout(runCtx, k.timeout)
 	defer cancel()
-
-	var cmd *exec.Cmd
-	if k.jumpHost != "" {
-		parts := make([]string, len(args))
-		for i, a := range args {
-			parts[i] = shellQuote(a)
-		}
-		remoteCmd := shellQuote(binary) + " " + strings.Join(parts, " ")
-		sshOpts := append(sshArgs(), sshTarget(k.jumpHost), remoteCmd)
-		cmd = exec.CommandContext(ctx, "ssh", sshOpts...)
-	} else {
-		cmd = exec.CommandContext(ctx, binary, args...)
-	}
-
-	out, err := cmd.CombinedOutput()
+	step(func() { out, err = k.command(ctx, binary, args...).CombinedOutput() })
 	if err != nil {
 		return out, fmt.Errorf("%s: %w", binary, err)
 	}
@@ -7409,29 +7413,10 @@ func (k *kubectlRunner) copyFileToPod(ns, pod, localPath, remotePath string) err
 	defer f.Close()
 
 	remoteCmd := "umask 077; cat > " + shellQuote(remotePath)
-	kcArgs := k.buildKubectlArgs([]string{"exec", "-i", pod, "-n", ns, "--", "sh", "-c", remoteCmd})
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
-	defer cancel()
-
-	var cmd *exec.Cmd
-	if k.jumpHost != "" {
-		parts := make([]string, len(kcArgs))
-		for i, a := range kcArgs {
-			parts[i] = shellQuote(a)
-		}
-		sshCmd := "kubectl " + strings.Join(parts, " ")
-		sshOpts := append(sshArgs(), sshTarget(k.jumpHost), sshCmd)
-		cmd = exec.CommandContext(ctx, "ssh", sshOpts...)
-	} else {
-		cmd = exec.CommandContext(ctx, "kubectl", kcArgs...)
-	}
-	cmd.Stdin = f
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("copy to pod: %w: %s", err, strings.TrimSpace(string(out)))
-	}
-	return nil
+	step(func() {
+		_, err = k.runIn(runCtx, 10*time.Minute, f, "exec", "-i", pod, "-n", ns, "--", "sh", "-c", remoteCmd)
+	})
+	return err
 }
 
 // safeName replaces characters unsafe for tar paths (/, :, space) with _.
@@ -8346,7 +8331,7 @@ func runK8sMode(args []string) int {
 		} else {
 			errorf("Ensure kubectl is installed and kubeconfig is accessible")
 		}
-		os.Exit(1)
+		return 1
 	}
 	logf("  %s", strings.SplitN(strings.TrimSpace(string(verOut)), "\n", 2)[0])
 
@@ -8413,10 +8398,10 @@ func runK8sMode(args []string) int {
 	}
 
 	// Open output archive
-	outFile, err := createPrivate(outPath)
+	outFile, done, err := createOutput(outPath)
 	if err != nil {
 		errorf("Cannot create output file %s: %v", outPath, err)
-		os.Exit(1)
+		return 1
 	}
 
 	cw, finalize, _ := newCompressedWriter(outFile, *compression)
@@ -8452,6 +8437,7 @@ func runK8sMode(args []string) int {
 	_ = addBytesToArchive(tw, archiveRoot+"/collection_manifest.json", manifestJSON)
 
 	writeErr := finishBundle(tw, finalize, outFile)
+	done()
 
 	elapsed := time.Since(collectionStart).Round(time.Second)
 	if writeErr != nil {
@@ -8827,6 +8813,7 @@ func main() {
 	// Subcommand routing: must precede flag.Parse() so k8s-specific flags are
 	// not seen by the global flag set and --help stays uncluttered.
 	if len(os.Args) > 1 && os.Args[1] == "k8s" {
+		startSignalHandler()
 		exitCode = runK8sMode(os.Args[2:])
 		return
 	}
