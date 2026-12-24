@@ -244,7 +244,7 @@ Use `--container-id` to scope to specific nodes, `--clients` to include client n
 
 > **Note:** `--clients` and `--clients-only` can significantly increase collection size — each client host adds roughly the same log volume as a backend. Only use it when investigating a client-side issue (e.g. Kubernetes/CSI clients, NFS/SMB clients). For most support cases, leave it off.
 
-> **Failed hosts:** every discovered host is listed in the bundle. A host that could not be deployed to or collected from gets `hosts/<host>/COLLECTION_FAILED.txt` and an entry in `failed_hosts` / `failed_reasons` in `cluster_summary.json`. The run exits non-zero (1) when no host could be collected; a partial run still exits 0, so check the summary.
+> **Failed hosts:** every discovered host is listed in the bundle. A host that could not be deployed to or collected from gets `hosts/<host>/COLLECTION_FAILED.txt` and an entry in `failed_hosts` / `failed_reasons` in `cluster_summary.json`. The run exits non-zero (1) when no host could be collected; a partial run still exits 0, so check the summary. An archive that arrives cut off or damaged also counts as a failed host: what can be read of it is merged, `COLLECTION_FAILED.txt` names the file in which it ends, and the run keeps the archive and exits 1.
 
 > **Signal handling:** If you press Ctrl+C during cluster collection, the tool will SSH to all active remote nodes, kill any running collection processes, and clean up the temporary binary before exiting.
 
@@ -626,9 +626,14 @@ The log always includes verbose output (commands run, files collected/skipped, w
 
 Before writing, the tool checks:
 - At least 200 MB free on the output filesystem (local and each remote node)
+- At least 200 MB free in `TMPDIR` (default `/tmp`) on the node that runs a cluster collection, because the archives of all hosts pass through it, and on every node that collects traces. Without it a node leaves the traces out and collects the rest
 - Nodes with low disk space are warned but collection continues where possible
 
 Use `--output` to write to a different filesystem if space is tight.
+
+If a write to the bundle fails during the run, for example because the disk is full, the run says `Bundle INCOMPLETE` with the reason, does not upload the bundle and exits 1. The bundle ends early but stays on disk, because what it holds can still be unpacked. Only a node of a cluster run with `--upload` removes its own.
+
+In a cluster run the archive of each host waits in `TMPDIR` until it is merged, and is deleted only when all of it is in the bundle. If there is no room for one, or a write fails, the archives that are left stay there, the run prints their paths and exits 1. Each of them is a bundle of one host that can be used on its own; with `--anonymize` they are not anonymized yet.
 
 If the disk that holds `/opt/weka` is at the free-space limit of WEKA's trace retention, WEKA deletes its oldest traces to make room for what this tool writes there; point both `--output` and `TMPDIR` (temporary files, `/tmp` by default) to another disk to avoid that.
 

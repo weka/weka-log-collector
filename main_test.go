@@ -10,8 +10,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -3378,8 +3380,12 @@ func TestOutputFilesArePrivate(t *testing.T) {
 		}
 		local, merged, k8s, staged, key := path("local.tar.gz"), path("merged.tar.gz"), path("k8s.tar.gz"), path("staged.tar.gz"), path("key.json")
 		captureOutput(t, func() {
-			writeArchive(local, false, ProfileDefault, from, time.Now(), 5*time.Second, 5*time.Second, true, true, nil, nil, nil, "gzip")
-			writeMergedArchive(merged, false, nil, ProfileDefault, from, time.Now(), 5*time.Second, 5*time.Second, true, time.Now(), nil, "gzip")
+			if err := writeArchive(local, false, ProfileDefault, from, time.Now(), 5*time.Second, 5*time.Second, true, true, nil, nil, nil, "gzip"); err != nil {
+				t.Errorf("local run: %v", err)
+			}
+			if _, err := writeMergedArchive(merged, false, nil, ProfileDefault, from, time.Now(), 5*time.Second, 5*time.Second, true, time.Now(), nil, "gzip"); err != nil {
+				t.Errorf("cluster run: %v", err)
+			}
 			if code := runK8sMode([]string{"--output", k8s, "--cmd-timeout", "5s"}); code != 0 {
 				t.Errorf("k8s run: exit %d", code)
 			}
@@ -3577,6 +3583,370 @@ func TestOwnerHint(t *testing.T) {
 		got := ownerHint("/b/x.tar.gz", c.owner, c.loginUID)
 		if (c.want == "") != (got == "") || !strings.Contains(got, c.want) {
 			t.Errorf("owner %d, login %q: got %q, want %q", c.owner, c.loginUID, got, c.want)
+		}
+	}
+}
+
+// inChild returns true in a child process that runs only the calling test. The
+// first call starts that child, reports its result and returns false.
+func inChild(t *testing.T) bool {
+	t.Helper()
+	const env = "WLC_TEST_CHILD"
+	if os.Getenv(env) != "" {
+		return true
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^"+t.Name()+"$")
+	cmd.Env = append(os.Environ(), env+"=1")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Errorf("%v\n%s", err, out)
+	}
+	return false
+}
+
+// limitFileSize lets every write past n bytes of a file fail until the
+// returned function is called, like a full disk. xz inherits the limit. Only
+// for a test in a child process: the limit also applies to the files of go test.
+func limitFileSize(t *testing.T, n uint64) (restore func()) {
+	t.Helper()
+	var old syscall.Rlimit
+	if err := syscall.Getrlimit(syscall.RLIMIT_FSIZE, &old); err != nil {
+		t.Fatal(err)
+	}
+	signal.Ignore(syscall.SIGXFSZ)
+	limit := old
+	limit.Cur = n
+	if err := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &limit); err != nil {
+		t.Fatal(err)
+	}
+	return func() {
+		if err := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &old); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// A write error in any mode is returned, the run does not report success, and
+// what was written stays.
+func TestCutBundleIsReported(t *testing.T) {
+	if !inChild(t) {
+		return
+	}
+	formats := []string{"gzip"}
+	xz, xzErr := exec.LookPath("xz")
+	bin := stubPath(t, map[string]string{"kubectl": "[ \"$1\" = version ] && echo v1 && exit 0\nexit 1\n"})
+	if xzErr == nil {
+		formats = append(formats, "xz")
+		if err := os.Symlink(xz, filepath.Join(bin, "xz")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	from := time.Now().Add(-time.Minute)
+	for _, format := range formats {
+		for mode, run := range map[string]func(string) error{
+			"local": func(out string) error {
+				return writeArchive(out, false, ProfileDefault, from, time.Now(), 5*time.Second, 5*time.Second, true, true, nil, nil, nil, format)
+			},
+			"cluster": func(out string) error {
+				_, err := writeMergedArchive(out, false, nil, ProfileDefault, from, time.Now(), 5*time.Second, 5*time.Second, true, time.Now(), nil, format)
+				return err
+			},
+			"k8s": func(out string) error {
+				if code := runK8sMode([]string{"--output", out, "--cmd-timeout", "5s", "--compression", format}); code != 0 {
+					return syscall.EFBIG
+				}
+				return nil
+			},
+		} {
+			out := filepath.Join(t.TempDir(), "bundle")
+			var err error
+			console, _ := captureOutput(t, func() {
+				defer limitFileSize(t, 100)()
+				err = run(out)
+			})
+			if err == nil || !strings.Contains(err.Error(), "ile too large") {
+				t.Errorf("%s %s: got error %v", format, mode, err)
+			}
+			if !strings.Contains(console, "Bundle INCOMPLETE: ") || !strings.Contains(console, "ile too large") || strings.Contains(console, "ollection complete") {
+				t.Errorf("%s %s: wrong final message:\n%s", format, mode, console)
+			}
+			if fi, err := os.Stat(out); err != nil || fi.Size() == 0 {
+				t.Errorf("%s %s: the cut bundle is gone or empty: %v", format, mode, err)
+			}
+		}
+	}
+}
+
+// An xz that dies, or that stops reading, ends the write, and its own message
+// is in the error.
+func TestXzFailureDoesNotBlock(t *testing.T) {
+	defer func(d time.Duration) { xzStallLimit = d }(xzStallLimit)
+	for _, c := range []struct {
+		script string
+		limit  time.Duration
+		want   string
+	}{
+		{"echo 'xz: (stdout): Write error' >&2; exit 1", time.Hour, "exit status 1: xz: (stdout): Write error"},
+		{"exec /bin/sleep 300", 200 * time.Millisecond, "xz made no progress for 200ms"},
+	} {
+		xzStallLimit = c.limit
+		stubPath(t, map[string]string{"xz": c.script + "\n"})
+		done := make(chan error, 1)
+		go func() {
+			cw, finalize, _ := newCompressedWriter(io.Discard, "xz", gzip.DefaultCompression)
+			tw := tar.NewWriter(cw)
+			_ = addBytesToArchive(tw, "a", bytes.Repeat([]byte("line\n"), 1<<20))
+			done <- finishBundle(tw, finalize, nil)
+		}()
+		select {
+		case err := <-done:
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Errorf("got %v, want %q", err, c.want)
+			}
+		case <-time.After(time.Minute):
+			t.Fatalf("still waiting for xz (%s)", c.script)
+		}
+	}
+}
+
+// tempHostArchives writes a host archive with n bytes that cannot be
+// compressed for each host, as collectFromHost leaves it.
+func tempHostArchives(t *testing.T, n int, hosts ...string) (results []HostResult, content map[string][]byte) {
+	t.Helper()
+	content = map[string][]byte{}
+	for i, host := range hosts {
+		data := make([]byte, n)
+		rand.New(rand.NewSource(int64(i))).Read(data)
+		content[host] = data
+		var buf bytes.Buffer
+		gw := gzip.NewWriter(&buf)
+		tw := tar.NewWriter(gw)
+		_ = tw.WriteHeader(&tar.Header{Name: "old/hosts/" + host + "/traces/t.tar.gz", Mode: 0644, Size: int64(n)})
+		_, _ = tw.Write(data)
+		mj, _ := json.Marshal(HostManifest{Hostname: host})
+		_ = tw.WriteHeader(&tar.Header{Name: "old/collection_manifest.json", Mode: 0644, Size: int64(len(mj))})
+		_, _ = tw.Write(mj)
+		tw.Close()
+		gw.Close()
+		path := filepath.Join(t.TempDir(), "wlc-host-"+host+".tar.gz")
+		if err := os.WriteFile(path, buf.Bytes(), 0600); err != nil {
+			t.Fatal(err)
+		}
+		results = append(results, HostResult{Host: host, TempFile: path})
+	}
+	return results, content
+}
+
+// mergeHosts runs writeMergedArchive without cluster-wide commands.
+func mergeHosts(out string, results []HostResult, format string) (int, error) {
+	now := time.Now()
+	return writeMergedArchive(out, false, results, ProfileDefault, now.Add(-time.Minute), now, 5*time.Second, 5*time.Second, true, now, nil, format)
+}
+
+// bundleEntries reads the entries of a gzip bundle, without the root folder,
+// up to its end or the place where it is cut off.
+func bundleEntries(t *testing.T, path string) (entries map[string]string, readErr error) {
+	t.Helper()
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	gr, err := gzip.NewReader(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries = map[string]string{}
+	tr := tar.NewReader(gr)
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			return entries, nil
+		}
+		if err != nil {
+			return entries, err
+		}
+		data, err := io.ReadAll(tr)
+		if err != nil {
+			return entries, err
+		}
+		_, name, _ := strings.Cut(hdr.Name, "/")
+		entries[name] = string(data)
+	}
+}
+
+// checkKept compares the host archives that are still there with want, and
+// checks that the run printed the path of each of them and of no other.
+func checkKept(t *testing.T, results []HostResult, console string, want ...string) {
+	t.Helper()
+	_, list, _ := strings.Cut(console, "stay on this host")
+	for _, r := range results {
+		keep := false
+		for _, h := range want {
+			keep = keep || h == r.Host
+		}
+		if _, err := os.Stat(r.TempFile); (err == nil) != keep {
+			t.Errorf("host archive of %s: want kept=%v, got %v", r.Host, keep, err)
+		}
+		if strings.Contains(list, r.TempFile) != keep {
+			t.Errorf("host archive of %s: want printed=%v:\n%s", r.Host, keep, console)
+		}
+	}
+}
+
+// When the disk gets full during the merge, a host archive is deleted only if
+// all of it is in the bundle.
+func TestMergeOnFullDiskKeepsHostArchives(t *testing.T) {
+	if !inChild(t) {
+		return
+	}
+	xz, xzErr := exec.LookPath("xz")
+	bin := stubPath(t, nil)
+	formats := []string{"gzip"}
+	if xzErr == nil {
+		formats = append(formats, "xz")
+		if err := os.Symlink(xz, filepath.Join(bin, "xz")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const size = 400 << 10
+	for _, format := range formats {
+		out := filepath.Join(t.TempDir(), "bundle")
+		results, content := tempHostArchives(t, size, "node-a", "node-b", "node-c")
+		var err error
+		console, _ := captureOutput(t, func() {
+			defer limitFileSize(t, size*3/2)()
+			_, err = mergeHosts(out, results, format)
+		})
+		if err == nil || !strings.Contains(console, "Bundle INCOMPLETE") {
+			t.Errorf("%s: error %v, output:\n%s", format, err, console)
+		}
+		if format == "xz" { // cannot say how much of the data is written
+			checkKept(t, results, console, "node-a", "node-b", "node-c")
+		} else {
+			checkKept(t, results, console, "node-b", "node-c")
+			entries, _ := bundleEntries(t, out)
+			if entries["hosts/node-a/traces/t.tar.gz"] != string(content["node-a"]) {
+				t.Error("the archive of node-a was deleted, but its data is not in the bundle")
+			}
+		}
+
+		// With enough space all of them are merged and deleted.
+		results, _ = tempHostArchives(t, size, "node-a", "node-b")
+		var n int
+		console, _ = captureOutput(t, func() { n, err = mergeHosts(out, results, format) })
+		if n != 2 || err != nil {
+			t.Errorf("%s: merged %d hosts, %v", format, n, err)
+		}
+		checkKept(t, results, console)
+	}
+}
+
+// A host archive that does not fit on the disk is left out, and the bundle
+// stays readable.
+func TestMergeChecksSpaceBefore(t *testing.T) {
+	stubPath(t, nil)
+	out := filepath.Join(t.TempDir(), "bundle")
+	results, _ := tempHostArchives(t, 1000, "node-a", "node-b", "node-c")
+	di, err := checkDiskSpace(results[1].TempFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(results[1].TempFile, int64(di.AvailMB+1024)<<20); err != nil {
+		t.Skip("no sparse files here:", err)
+	}
+	var n int
+	console, _ := captureOutput(t, func() { n, err = mergeHosts(out, results, "gzip") })
+	if n != 2 || err == nil {
+		t.Errorf("merged %d hosts, error %v", n, err)
+	}
+	checkKept(t, results, console, "node-b")
+	entries, readErr := bundleEntries(t, out)
+	if readErr != nil {
+		t.Error(readErr)
+	}
+	if !strings.Contains(entries["cluster_summary.json"], "MB free on") {
+		t.Errorf("reason not in the summary: %s", entries["cluster_summary.json"])
+	}
+	for _, name := range []string{"hosts/node-a/traces/t.tar.gz", "hosts/node-c/traces/t.tar.gz"} {
+		if len(entries[name]) != 1000 {
+			t.Errorf("%s: %d bytes", name, len(entries[name]))
+		}
+	}
+}
+
+// A host archive that is cut off counts as failed; what it holds and all other
+// hosts are in the bundle.
+func TestMergeCutHostArchive(t *testing.T) {
+	saved := globalAnonymizer
+	defer func() { globalAnonymizer = saved }()
+	stubPath(t, nil)
+	const size = 200000
+	for _, anonymize := range []bool{false, true} {
+		globalAnonymizer = newAnonymizer(anonymize)
+		globalAnonymizer.finalize()
+		out := filepath.Join(t.TempDir(), "bundle")
+		results, content := tempHostArchives(t, size, "node-a", "node-b", "node-c")
+		if err := os.Truncate(results[1].TempFile, size/2); err != nil {
+			t.Fatal(err)
+		}
+		var n int
+		var err error
+		console, _ := captureOutput(t, func() { n, err = mergeHosts(out, results, "gzip") })
+		if n != 2 || err == nil {
+			t.Errorf("merged %d hosts, error %v", n, err)
+		}
+		checkKept(t, results, console, "node-b")
+		entries, readErr := bundleEntries(t, out)
+		if readErr != nil {
+			t.Error(readErr)
+		}
+		for _, h := range []string{"node-a", "node-c"} {
+			if got := entries["hosts/"+h+"/traces/t.tar.gz"]; got != string(content[h]) {
+				t.Errorf("%s: %d bytes, not the original data", h, len(got))
+			}
+		}
+		if got := entries["hosts/node-b/traces/t.tar.gz"]; len(got) < size/3 || got[:size/3] != string(content["node-b"][:size/3]) {
+			t.Errorf("node-b: the readable part is not in the bundle (%d bytes)", len(got))
+		}
+		if note := entries["hosts/node-b/COLLECTION_FAILED.txt"]; !strings.Contains(note, "cut off") || !strings.Contains(note, "t.tar.gz") {
+			t.Errorf("no note about the cut archive: %q", note)
+		}
+		if !strings.Contains(entries["cluster_summary.json"], `"failed": 1`) {
+			t.Errorf("summary: %s", entries["cluster_summary.json"])
+		}
+	}
+}
+
+// Too little space for temporary files is named as the reason: before the
+// traces are collected, and when a host could not be collected.
+func TestLowTempSpaceIsNamed(t *testing.T) {
+	defer func(n uint64) { minFreeSpaceMB = n }(minFreeSpaceMB)
+	defer func(p string) { resolvedTraceExtractorPath = p }(resolvedTraceExtractorPath)
+	const want = "MB free in the temporary directory "
+	bin := stubPath(t, map[string]string{
+		"ssh":       "echo part of an archive\nexit 141\n",
+		"extractor": ": > \"$0.ran\"\nexit 1\n",
+	})
+	resolvedTraceExtractorPath = filepath.Join(bin, "extractor")
+	for _, low := range []bool{true, false} {
+		minFreeSpaceMB = 0
+		if low {
+			minFreeSpaceMB = 1 << 50
+		}
+		var traces *TraceResult
+		var host HostResult
+		captureOutput(t, func() {
+			traces = runTraceExtractor(tar.NewWriter(io.Discard), "root", "node-a", time.Now().Add(-time.Minute), time.Now())
+			host = collectFromHost("192.0.2.1", "", "", ProfileDefault, time.Time{}, time.Time{}, time.Minute, nil)
+		})
+		if traces.Status != "failed" || strings.Contains(traces.Reason, want) != low {
+			t.Errorf("low=%v: traces %+v", low, traces)
+		}
+		if _, err := os.Stat(resolvedTraceExtractorPath + ".ran"); (err == nil) == low {
+			t.Errorf("low=%v: extractor: %v", low, err)
+		}
+		if host.Err == nil || strings.Contains(host.Err.Error(), want) != low {
+			t.Errorf("low=%v: host error %v", low, host.Err)
 		}
 	}
 }

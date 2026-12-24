@@ -2989,12 +2989,10 @@ var logFileSpecs = []LogFileSpec{
 
 // ── space checking ────────────────────────────────────────────────────────────
 
-const (
-	// minFreeSpaceMB is the minimum free space (MB) we require on the output
-	// filesystem before starting collection. Writing even a compressed bundle
-	// can temporarily use more than the final size.
-	minFreeSpaceMB = 200
-)
+// minFreeSpaceMB is the minimum free space (MB) we require on the output
+// filesystem and in the temp dir before starting collection. Writing even a
+// compressed bundle can temporarily use more than the final size.
+var minFreeSpaceMB uint64 = 200
 
 type diskInfo struct {
 	AvailMB uint64
@@ -3020,6 +3018,17 @@ func checkDiskSpace(path string) (diskInfo, error) {
 	availMB := (stat.Bavail * blockSize) / (1024 * 1024)
 	totalMB := (stat.Blocks * blockSize) / (1024 * 1024)
 	return diskInfo{AvailMB: availMB, TotalMB: totalMB, Path: dir}, nil
+}
+
+// lowTempSpace says how little space is free in the directory for temporary
+// files, or returns "" if it is enough. The host archives of a cluster run and
+// the output of trace_extractor go there.
+func lowTempSpace() string {
+	di, err := checkDiskSpace(os.TempDir())
+	if err != nil || di.AvailMB >= minFreeSpaceMB {
+		return ""
+	}
+	return fmt.Sprintf("only %d MB free in the temporary directory %s", di.AvailMB, os.TempDir())
 }
 
 // checkRemoteDiskSpace SSHes to sshTarget and returns available space on the
@@ -5036,8 +5045,28 @@ func addRawFileToArchive(tw *tar.Writer, destPath, srcPath string) error {
 	if err := tw.WriteHeader(hdr); err != nil {
 		return err
 	}
-	_, err = io.Copy(tw, f)
-	return err
+	return copyEntry(tw, f, fi.Size())
+}
+
+// copyEntry copies the size bytes of an entry from r to tw. If r ends early,
+// the rest is filled with zeros, because otherwise every later entry of the
+// bundle would be lost too, and the error of r is returned.
+func copyEntry(tw *tar.Writer, r io.Reader, size int64) error {
+	n, err := io.CopyN(tw, r, size)
+	if err == nil {
+		return nil
+	}
+	if _, fillErr := io.CopyN(tw, zeroReader{}, size-n); fillErr != nil {
+		return fillErr
+	}
+	return fmt.Errorf("only %d of %d bytes could be read, the rest is filled with zeros: %w", n, size, err)
+}
+
+type zeroReader struct{}
+
+func (zeroReader) Read(p []byte) (int, error) {
+	clear(p)
+	return len(p), nil
 }
 
 var (
@@ -5155,6 +5184,12 @@ func runTraceExtractor(tw *tar.Writer, archiveRoot, pathHostname string, from, t
 		res.To = end.UTC().Format(time.RFC3339)
 	}
 
+	if low := lowTempSpace(); low != "" {
+		warnf("[traces] not collected: %s", low)
+		res.Status = "failed"
+		res.Reason = low
+		return res
+	}
 	tmpDir, err := os.MkdirTemp("", "wlc-traces-*")
 	if err != nil {
 		warnf("[traces] could not create temp dir: %v", err)
@@ -5218,6 +5253,9 @@ func runTraceExtractor(tw *tar.Writer, archiveRoot, pathHostname string, from, t
 		exitDesc = runErr.Error()
 	}
 	if res.Status != "" {
+		if low := lowTempSpace(); low != "" {
+			res.Reason += " (" + low + ")"
+		}
 		// Nothing was added to the bundle: report no shards, and say how
 		// many the extractor had selected (explains most timeouts).
 		if res.Shards > 0 {
@@ -5602,6 +5640,7 @@ func collectFromHost(host, displayName, selfPath, profile string, from, to time.
 	tmpFile.Close()
 
 	if runErr != nil {
+		low := lowTempSpace() // before the partial archive is gone
 		os.Remove(tmpPath)
 		if exitErr, ok := runErr.(*exec.ExitError); ok {
 			exitCode := exitErr.ExitCode()
@@ -5616,6 +5655,9 @@ func collectFromHost(host, displayName, selfPath, profile string, from, to time.
 			result.Stderr = errMsg
 		} else {
 			result.Err = fmt.Errorf("SSH error: %v", runErr)
+		}
+		if low != "" {
+			result.Err = fmt.Errorf("%s on this host: %w", low, result.Err)
 		}
 		return result
 	}
@@ -6668,7 +6710,9 @@ func ownerHint(path string, owner uint32, loginUID string) string {
 // ── archive merging ───────────────────────────────────────────────────────────
 
 // mergeArchive reads a tar.gz from src and re-writes every entry into
-// the destination tar.Writer under a new root prefix.
+// the destination tar.Writer under a new root prefix. If src is cut off or
+// damaged, everything up to there is written, tw can take further entries, and
+// the error names the place.
 func mergeArchive(tw *tar.Writer, src io.Reader, newRoot string) (*HostManifest, error) {
 	var hostManifest *HostManifest
 	gr, err := gzip.NewReader(src)
@@ -6678,13 +6722,14 @@ func mergeArchive(tw *tar.Writer, src io.Reader, newRoot string) (*HostManifest,
 	defer gr.Close()
 	tr := tar.NewReader(gr)
 	transform := globalAnonymizer.enabled
+	last := "its start"
 	for {
 		hdr, err := tr.Next()
 		if err == io.EOF {
 			break
 		}
 		if err != nil {
-			return nil, fmt.Errorf("tar read: %w", err)
+			return hostManifest, fmt.Errorf("host archive cut off or damaged after %s: %w", last, err)
 		}
 		// strip old root prefix (first path component) and replace with newRoot
 		parts := strings.SplitN(hdr.Name, "/", 2)
@@ -6692,6 +6737,7 @@ func mergeArchive(tw *tar.Writer, src io.Reader, newRoot string) (*HostManifest,
 		if len(parts) > 1 {
 			rest = parts[1]
 		}
+		last = rest
 		hdr.Name = filepath.Join(newRoot, rest)
 
 		// The host's collection_manifest.json: a --node-only archive keeps it
@@ -6705,7 +6751,7 @@ func mergeArchive(tw *tar.Writer, src io.Reader, newRoot string) (*HostManifest,
 			hdr.Size <= maxManifestSize {
 			data, err = io.ReadAll(tr)
 			if err != nil {
-				return nil, fmt.Errorf("tar read entry: %w", err)
+				return hostManifest, fmt.Errorf("host archive cut off or damaged in %s: %w", last, err)
 			}
 			buffered = true
 			if m := parseHostManifest(data); m != nil {
@@ -6725,14 +6771,12 @@ func mergeArchive(tw *tar.Writer, src io.Reader, newRoot string) (*HostManifest,
 			hdr.Name = string(globalAnonymizer.Apply([]byte(hdr.Name)))
 		}
 
+		var readErr error
 		if transform {
 			// Read entry into memory, apply transforms, rewrite header with
 			// the (possibly changed) size.
 			if !buffered {
-				data, err = io.ReadAll(tr)
-				if err != nil {
-					return nil, fmt.Errorf("tar read entry: %w", err)
-				}
+				data, readErr = io.ReadAll(tr)
 			}
 			data = archiveContent(data)
 			buffered = true
@@ -6746,13 +6790,16 @@ func mergeArchive(tw *tar.Writer, src io.Reader, newRoot string) (*HostManifest,
 			if _, err := tw.Write(data); err != nil {
 				return nil, fmt.Errorf("tar write data: %w", err)
 			}
+			if readErr != nil {
+				return hostManifest, fmt.Errorf("host archive cut off or damaged in %s: only %d bytes could be read: %w", last, len(data), readErr)
+			}
 			continue
 		}
 		if err := tw.WriteHeader(hdr); err != nil {
 			return nil, fmt.Errorf("tar write header: %w", err)
 		}
-		if _, err := io.Copy(tw, tr); err != nil {
-			return nil, fmt.Errorf("tar copy: %w", err)
+		if err := copyEntry(tw, tr, hdr.Size); err != nil {
+			return hostManifest, fmt.Errorf("host archive cut off or damaged in %s: %w", last, err)
 		}
 	}
 	return hostManifest, nil
@@ -6792,24 +6839,41 @@ func archiveExt(compression string) string {
 //
 // For "xz", it execs the system xz binary with -T0 (multi-threaded). If xz is
 // not on PATH, it warns and falls back to gzip. gzipLevel is only used for gzip.
+// w is given to xz as it is: xz then writes to the file itself and can say why
+// a write failed.
 func newCompressedWriter(w io.Writer, compression string, gzipLevel int) (io.WriteCloser, func() error, string) {
 	if compression == "xz" {
 		xzPath, err := exec.LookPath("xz")
 		if err != nil {
 			warnf("xz binary not found — falling back to gzip (install xz-utils or xz to use --compression xz)")
 		} else {
-			pr, pw := io.Pipe()
 			cmd := exec.Command(xzPath, "-z", "-T0", "-")
-			cmd.Stdin = pr
 			cmd.Stdout = w
 			var stderrBuf bytes.Buffer
 			cmd.Stderr = &stderrBuf
-			if startErr := cmd.Start(); startErr != nil {
+			// A pipe of the OS: when xz dies, the next write fails.
+			pw, startErr := cmd.StdinPipe()
+			if startErr == nil {
+				startErr = cmd.Start()
+			}
+			if startErr != nil {
 				warnf("Failed to start xz: %v — falling back to gzip", startErr)
 			} else {
-				return pw, func() error {
+				var stalled atomic.Bool
+				watchdog := time.AfterFunc(xzStallLimit, func() {
+					stalled.Store(true)
+					_ = cmd.Process.Kill()
+				})
+				watchdog.Stop()
+				return xzWriter{pw, watchdog}, func() error {
+					watchdog.Reset(xzStallLimit)
+					defer watchdog.Stop()
 					pw.Close()
-					if waitErr := cmd.Wait(); waitErr != nil {
+					waitErr := cmd.Wait()
+					if stalled.Load() {
+						return fmt.Errorf("xz made no progress for %s and was stopped", xzStallLimit)
+					}
+					if waitErr != nil {
 						return fmt.Errorf("xz: %v: %s", waitErr, strings.TrimSpace(stderrBuf.String()))
 					}
 					return nil
@@ -6822,6 +6886,46 @@ func newCompressedWriter(w io.Writer, compression string, gzipLevel int) (io.Wri
 		gz, _ = gzip.NewWriterLevel(w, gzip.DefaultCompression)
 	}
 	return gz, gz.Close, "gzip"
+}
+
+// xzStallLimit is how long one write to xz, or its end, may take before xz is
+// killed. Long, because the output can go to a slow consumer.
+var xzStallLimit = 30 * time.Minute
+
+// xzWriter is the input of xz, with the watchdog running during each write.
+type xzWriter struct {
+	io.WriteCloser
+	watchdog *time.Timer
+}
+
+func (x xzWriter) Write(p []byte) (int, error) {
+	x.watchdog.Reset(xzStallLimit)
+	defer x.watchdog.Stop()
+	return x.WriteCloser.Write(p)
+}
+
+// finishBundle closes the tar, the compressor and the file (nil for stdout)
+// and returns the first write error of the whole bundle: tar and gzip keep the
+// error of an earlier write. The error of xz comes before that of tar, which
+// only sees the broken pipe.
+func finishBundle(tw *tar.Writer, finalize func() error, f *os.File) error {
+	tarErr := tw.Close()
+	err := finalize()
+	if f != nil {
+		if closeErr := f.Close(); err == nil {
+			err = closeErr
+		}
+	}
+	if err == nil {
+		err = tarErr
+	}
+	return err
+}
+
+// reportIncomplete says that the bundle was cut off by a write error.
+func reportIncomplete(outDesc string, err error) {
+	errorf("Bundle INCOMPLETE: %v", err)
+	errorf("  %s ends early. What it holds can still be unpacked.", outDesc)
 }
 
 // ── kubernetes collection ─────────────────────────────────────────────────────
@@ -8051,16 +8155,12 @@ func runK8sMode(args []string) int {
 	manifestJSON, _ := json.MarshalIndent(m, "", "  ")
 	_ = addBytesToArchive(tw, archiveRoot+"/collection_manifest.json", manifestJSON)
 
-	if err := tw.Close(); err != nil {
-		errorf("Finalizing tar: %v", err)
-	}
-	if err := finalize(); err != nil {
-		errorf("Finalizing archive: %v", err)
-	}
-	outFile.Close()
+	writeErr := finishBundle(tw, finalize, outFile)
 
 	elapsed := time.Since(collectionStart).Round(time.Second)
-	if info, err := os.Stat(outPath); err == nil {
+	if writeErr != nil {
+		reportIncomplete(outPath, writeErr)
+	} else if info, err := os.Stat(outPath); err == nil {
 		logf("\nK8s collection complete → %s (%d KB, took %s)",
 			outPath, info.Size()/1024, elapsed)
 	} else {
@@ -8069,7 +8169,7 @@ func runK8sMode(args []string) int {
 	logf("  Commands: %d total, %d failed", m.TotalCommands, m.FailedCommands)
 
 	uploadFailed := false
-	if *upload {
+	if *upload && writeErr == nil {
 		if err := uploadK8sBundle(kc, ns.Cluster, outPath); err != nil {
 			errorf("Upload failed: %v", err)
 			uploadFailed = true
@@ -8085,7 +8185,7 @@ func runK8sMode(args []string) int {
 		}
 	}
 	logOwnerHint(outPath)
-	if uploadFailed {
+	if uploadFailed || writeErr != nil {
 		return 1
 	}
 	return 0
@@ -8869,6 +8969,15 @@ func main() {
 		}
 	}
 
+	// The archives of all hosts pass through the temp dir, also with --output -.
+	if !*localOnly && (!*upload || toStdout) {
+		if low := lowTempSpace(); low != "" {
+			errorf("Not enough free space: %s, need at least %d MB.", low, minFreeSpaceMB)
+			errorf("Tip: free up space there, or set TMPDIR to a directory on another disk (with sudo: sudo TMPDIR=/path weka-log-collector ...).")
+			exitProcess(1)
+		}
+	}
+
 	// ── resolve container names from IDs (for log scoping) ───────────────
 	// When --container-id is given, resolve IDs to names (e.g. 36 → drives0)
 	// so remote nodes only collect /opt/weka/logs/<name>/ for those containers.
@@ -8903,7 +9012,15 @@ func main() {
 	if *localOnly {
 		localStart := time.Now()
 		phase("Local collection")
-		writeArchive(outPath, toStdout, *profileStr, from, to, *cmdTimeout, *statsTimeout, *noStats, *nodeOnly, containerNames, nil, extraCmds, *compression)
+		if err := writeArchive(outPath, toStdout, *profileStr, from, to, *cmdTimeout, *statsTimeout, *noStats, *nodeOnly, containerNames, nil, extraCmds, *compression); err != nil {
+			exitCode = 1
+			if *nodeOnly && *upload && !toStdout {
+				// Nobody looks for it on this node, and the disk is full.
+				os.Remove(outPath)
+				logf("Removed %s", outPath)
+			}
+			return
+		}
 		if !toStdout {
 			elapsed := time.Since(localStart).Round(time.Second)
 			logf("Collection complete → %s  (took %s)", outPath, elapsed)
@@ -8948,7 +9065,10 @@ func main() {
 			if err != nil {
 				warnf("Could not discover cluster hosts: %v", err)
 				warnf("Falling back to local-only collection. Use --host to specify hosts manually.")
-				writeArchive(outPath, toStdout, *profileStr, from, to, *cmdTimeout, *statsTimeout, *noStats, false, containerNames, nil, extraCmds, *compression)
+				if err := writeArchive(outPath, toStdout, *profileStr, from, to, *cmdTimeout, *statsTimeout, *noStats, false, containerNames, nil, extraCmds, *compression); err != nil {
+					exitCode = 1
+					return
+				}
 				if *upload && !toStdout {
 					if err := uploadBundle(outPath, 0); err != nil {
 						errorf("Upload failed: %v", err)
@@ -9140,15 +9260,21 @@ func main() {
 		go func() {
 			defer wg.Done()
 			logf("  [local] collecting (cluster-wide commands + node-local data)...")
-			writeArchive(outPath, false, *profileStr, from, to, *cmdTimeout, *statsTimeout, *noStats, false, containerNames, nil, extraCmds, *compression)
-			logf("  [local] uploading to Weka Home...")
-			err := uploadBundle(outPath, sharedSessionID)
-			if err == nil {
-				os.Remove(outPath) // uploaded; no need to keep local copy
-			} else {
-				errorf("[local] upload failed: %v", err)
+			err := writeArchive(outPath, false, *profileStr, from, to, *cmdTimeout, *statsTimeout, *noStats, false, containerNames, nil, extraCmds, *compression)
+			incomplete := err != nil
+			if !incomplete {
+				logf("  [local] uploading to Weka Home...")
+				err = uploadBundle(outPath, sharedSessionID)
+				if err == nil {
+					os.Remove(outPath) // uploaded; no need to keep local copy
+				} else {
+					errorf("[local] upload failed: %v", err)
+				}
 			}
 			mu.Lock()
+			if incomplete {
+				exitCode = 1
+			}
 			allResults = append(allResults, nodeUploadResult{"local", err})
 			mu.Unlock()
 		}()
@@ -9217,7 +9343,7 @@ func main() {
 	phase("Collecting from cluster hosts")
 	results := collectCluster(clusterHosts, nodeDisplayMap, selfPath, *profileStr, from, to, *cmdTimeout, 10, containerNames)
 	phase("Writing archive")
-	if writeMergedArchive(outPath, toStdout, results, *profileStr, from, to, *cmdTimeout, *statsTimeout, *noStats, collectionStart, extraCmds, *compression) == 0 {
+	if merged, err := writeMergedArchive(outPath, toStdout, results, *profileStr, from, to, *cmdTimeout, *statsTimeout, *noStats, collectionStart, extraCmds, *compression); merged == 0 || err != nil {
 		exitCode = 1
 	}
 }
@@ -9397,7 +9523,8 @@ func uploadCluster(hosts []string, displayNames map[string]string, selfPath, pro
 }
 
 // writeArchive performs a local collection and writes to outPath (or stdout).
-func writeArchive(outPath string, toStdout bool, profile string, from, to time.Time, cmdTimeout, statsTimeout time.Duration, noStats, nodeOnly bool, containerNames []string, extraManifests []HostManifest, extraCmds []CommandSpec, compression string) {
+// It returns the write error that cut the bundle off, if there was one.
+func writeArchive(outPath string, toStdout bool, profile string, from, to time.Time, cmdTimeout, statsTimeout time.Duration, noStats, nodeOnly bool, containerNames []string, extraManifests []HostManifest, extraCmds []CommandSpec, compression string) error {
 	clusterName := getClusterName()
 	if globalAnonymizer.enabled {
 		clusterName = "weka-cluster"
@@ -9410,6 +9537,7 @@ func writeArchive(outPath string, toStdout bool, profile string, from, to time.T
 	archiveRoot := fmt.Sprintf("%s-weka-logs-%s%s", clusterName, ts, anonSuffix)
 
 	var outWriter io.Writer
+	var outFile *os.File
 	var outDesc string
 
 	archiveDone := func() {}
@@ -9423,8 +9551,8 @@ func writeArchive(outPath string, toStdout bool, profile string, from, to time.T
 			errorf("Tip: check write permissions or use --output /data/weka-logs.tar.gz")
 			exitProcess(1)
 		}
-		defer f.Close()
 		archiveDone = removeOnInterrupt(outPath)
+		outFile = f
 		outWriter = f
 		outDesc = outPath
 	}
@@ -9485,13 +9613,12 @@ func writeArchive(outPath string, toStdout bool, profile string, from, to time.T
 		_ = addBytesToArchive(tw, filepath.Join(archiveRoot, "collection_manifest.json"), manifestJSON)
 	}
 
-	if err := tw.Close(); err != nil {
-		errorf("Finalizing tar: %v", err)
-	}
-	if err := finalize(); err != nil {
-		errorf("Finalizing archive: %v", err)
-	}
+	err = finishBundle(tw, finalize, outFile)
 	archiveDone()
+	if err != nil {
+		reportIncomplete(outDesc, err)
+		return err
+	}
 
 	logf("\nCollection complete → %s", outDesc)
 	logf("  Commands: %d total, %d failed", manifest.TotalCommands+clusterTotal, manifest.FailedCommands+clusterFailed)
@@ -9505,6 +9632,7 @@ func writeArchive(outPath string, toStdout bool, profile string, from, to time.T
 			logf("  Size:     %d KB", info.Size()/1024)
 		}
 	}
+	return nil
 }
 
 // addClusterWideCmdsToArchive runs cluster-wide weka commands (NodeLocal==false,
@@ -9591,8 +9719,10 @@ func addClusterWideCmdsToArchive(tw *tar.Writer, archiveRoot, profile string, fr
 
 // writeMergedArchive merges results from all cluster hosts into a single archive.
 //
-// It returns the number of hosts whose data made it into the bundle.
-func writeMergedArchive(outPath string, toStdout bool, results []HostResult, profile string, from, to time.Time, cmdTimeout, statsTimeout time.Duration, noStats bool, collectionStart time.Time, extraCmds []CommandSpec, compression string) int {
+// It returns the number of hosts whose data made it into the bundle. The error
+// is set if the bundle was cut off by a write error or if host archives were
+// kept: a host archive is deleted only when all of it is in the bundle.
+func writeMergedArchive(outPath string, toStdout bool, results []HostResult, profile string, from, to time.Time, cmdTimeout, statsTimeout time.Duration, noStats bool, collectionStart time.Time, extraCmds []CommandSpec, compression string) (int, error) {
 	clusterName := getClusterName()
 	if globalAnonymizer.enabled {
 		clusterName = "weka-cluster"
@@ -9604,23 +9734,20 @@ func writeMergedArchive(outPath string, toStdout bool, results []HostResult, pro
 	}
 	archiveRoot := fmt.Sprintf("%s-weka-logs-%s%s", clusterName, ts, anonSuffix)
 
-	var outWriter io.Writer
-	var outDesc string
+	out, outDesc := os.Stdout, "<stdout>"
+	var outFile *os.File
 
 	archiveDone := func() {}
-	if toStdout {
-		outWriter = os.Stdout
-		outDesc = "<stdout>"
-	} else {
+	if !toStdout {
 		f, err := createPrivate(outPath)
 		if err != nil {
 			errorf("Cannot create output file %s: %v", outPath, err)
 			errorf("Tip: check write permissions or use --output /data/weka-logs.tar.gz")
+			reportKeptArchives(results)
 			exitProcess(1)
 		}
-		defer f.Close()
 		archiveDone = removeOnInterrupt(outPath)
-		outWriter = f
+		out, outFile = f, f
 		outDesc = outPath
 	}
 
@@ -9628,7 +9755,7 @@ func writeMergedArchive(outPath string, toStdout bool, results []HostResult, pro
 	// data just like the per-node archives, compresses well at any level, and
 	// level 9 costs 3-4x more CPU for <5% size benefit — too expensive on a
 	// live Weka node receiving parallel SSH streams from the whole cluster.
-	cw, finalize, _ := newCompressedWriter(outWriter, compression, gzip.DefaultCompression)
+	cw, finalize, _ := newCompressedWriter(out, compression, gzip.DefaultCompression)
 	tw := tar.NewWriter(cw)
 
 	// ── run cluster-wide weka commands once on the orchestrator ───────────
@@ -9660,52 +9787,87 @@ func writeMergedArchive(outPath string, toStdout bool, results []HostResult, pro
 	traces := map[string]*TraceResult{}
 	var traceProblems []string
 
+	hostFailed := func(host string, err error, stderr string) {
+		failed++
+		failedHosts = append(failedHosts, host)
+		failedReasons = append(failedReasons, hostFailure{host, err.Error()})
+		errorf("[%s] FAILED: %v", host, err)
+		// Write a placeholder error file so the host is visible in the archive
+		errContent := fmt.Sprintf("Collection failed for host %s\nError: %v\n", host, err)
+		if stderr != "" {
+			errContent += "\nRemote output:\n" + stderr + "\n"
+		}
+		_ = addBytesToArchive(tw, filepath.Join(archiveRoot, "hosts", host, "COLLECTION_FAILED.txt"), []byte(errContent))
+	}
+
+	// flush writes out everything merged so far, so that a full disk shows
+	// before a host archive is deleted. xz cannot do that: with xz the host
+	// archives are deleted at the end.
+	gz, canFlush := cw.(*gzip.Writer)
+	fi, statErr := out.Stat()
+	outIsFile := statErr == nil && fi.Mode().IsRegular()
+	flush := func() error {
+		if err := tw.Flush(); err != nil || !canFlush {
+			return err
+		}
+		if err := gz.Flush(); err != nil || !outIsFile {
+			return err
+		}
+		return out.Sync()
+	}
+
+	var kept, merged []HostResult
+	writeErr := flush()
 	for _, r := range results {
 		if r.Err != nil {
-			failed++
-			failedHosts = append(failedHosts, r.Host)
-			failedReasons = append(failedReasons, hostFailure{r.Host, r.Err.Error()})
-			errorf("[%s] FAILED: %v", r.Host, r.Err)
-			// Write a placeholder error file so the host is visible in the archive
-			errContent := []byte(fmt.Sprintf("Collection failed for host %s\nError: %v\n", r.Host, r.Err))
-			if r.Stderr != "" {
-				errContent = append(errContent, []byte("\nRemote output:\n"+r.Stderr+"\n")...)
+			hostFailed(r.Host, r.Err, r.Stderr)
+			continue
+		}
+		if writeErr != nil {
+			kept = append(kept, r)
+			continue
+		}
+		var size int64
+		if info, err := os.Stat(r.TempFile); err == nil {
+			size = info.Size()
+		}
+		if outIsFile && !toStdout {
+			if err := checkMergeSpace(outPath, size); err != nil {
+				hostFailed(r.Host, err, "")
+				kept = append(kept, r)
+				continue
 			}
-			_ = addBytesToArchive(tw,
-				filepath.Join(archiveRoot, "hosts", r.Host, "COLLECTION_FAILED.txt"),
-				errContent)
-			continue
 		}
-		// Open temp file, merge, then delete — only one host archive in memory at a time.
-		f, openErr := os.Open(r.TempFile)
-		if openErr != nil {
-			errorf("[%s] failed to open temp archive %s: %v", r.Host, r.TempFile, openErr)
-			failed++
-			failedHosts = append(failedHosts, r.Host)
-			failedReasons = append(failedReasons, hostFailure{r.Host, "open host archive: " + openErr.Error()})
-			os.Remove(r.TempFile)
-			continue
-		}
-		stat, _ := f.Stat()
 		if globalAnonymizer.enabled {
-			logf("  [%s] anonymizing and merging (%d KB)...", r.Host, stat.Size()/1024)
+			logf("  [%s] anonymizing and merging (%d KB)...", r.Host, size/1024)
 		}
 		mergeStart := time.Now()
-		hostManifest, mergeErr := mergeArchive(tw, f, archiveRoot)
-		f.Close()
-		os.Remove(r.TempFile)
-		if mergeErr != nil {
-			errorf("[%s] failed to merge archive: %v", r.Host, mergeErr)
-			failed++
-			failedHosts = append(failedHosts, r.Host)
-			failedReasons = append(failedReasons, hostFailure{r.Host, "merge host archive: " + mergeErr.Error()})
+		var hostManifest *HostManifest
+		f, mergeErr := os.Open(r.TempFile)
+		if mergeErr == nil {
+			hostManifest, mergeErr = mergeArchive(tw, f, archiveRoot)
+			f.Close()
+		}
+		if writeErr = flush(); writeErr != nil {
+			errorf("[%s] not merged: %v", r.Host, writeErr)
+			kept = append(kept, r)
 			continue
+		}
+		if mergeErr != nil {
+			hostFailed(r.Host, mergeErr, "")
+			kept = append(kept, r)
+			continue
+		}
+		if canFlush {
+			os.Remove(r.TempFile)
+		} else {
+			merged = append(merged, r)
 		}
 		succeeded++
 		if globalAnonymizer.enabled {
-			logf("  [%s] merged OK (%d KB, %s)", r.Host, stat.Size()/1024, time.Since(mergeStart).Round(time.Second))
+			logf("  [%s] merged OK (%d KB, %s)", r.Host, size/1024, time.Since(mergeStart).Round(time.Second))
 		} else {
-			logf("  [%s] merged OK (%d KB)", r.Host, stat.Size()/1024)
+			logf("  [%s] merged OK (%d KB)", r.Host, size/1024)
 		}
 		if tr := hostTraceResult(r.Host, hostManifest); tr != nil {
 			// Key by the host's directory name in the bundle (hosts/<name>/),
@@ -9769,13 +9931,19 @@ func writeMergedArchive(outPath string, toStdout bool, results []HostResult, pro
 	summaryJSON, _ := json.MarshalIndent(summary, "", "  ")
 	_ = addBytesToArchive(tw, filepath.Join(archiveRoot, "cluster_summary.json"), summaryJSON)
 
-	if err := tw.Close(); err != nil {
-		errorf("Finalizing tar: %v", err)
-	}
-	if err := finalize(); err != nil {
-		errorf("Finalizing archive: %v", err)
+	err := finishBundle(tw, finalize, outFile)
+	if err == nil {
+		err = writeErr // the disk did not confirm the data
 	}
 	archiveDone()
+	if err != nil {
+		reportIncomplete(outDesc, err)
+		reportKeptArchives(append(merged, kept...))
+		return succeeded, err
+	}
+	for _, r := range merged {
+		os.Remove(r.TempFile)
+	}
 
 	elapsed := time.Since(collectionStart).Round(time.Second)
 	logf("\nCluster collection complete → %s", outDesc)
@@ -9802,7 +9970,45 @@ func writeMergedArchive(outPath string, toStdout bool, results []HostResult, pro
 	if succeeded == 0 {
 		errorf("No host data was collected (%d host(s) failed). The bundle holds only cluster-wide output and the failure list.", failed)
 	}
-	return succeeded
+	if len(kept) > 0 {
+		reportKeptArchives(kept)
+		return succeeded, fmt.Errorf("%d host archive(s) not merged", len(kept))
+	}
+	return succeeded, nil
+}
+
+// mergeReserveMB is what checkMergeSpace leaves free for the rest of the bundle.
+const mergeReserveMB = 20
+
+// checkMergeSpace returns an error if the disk of the bundle has no room for a
+// host archive of size bytes, which needs about the same space in the bundle.
+func checkMergeSpace(outPath string, size int64) error {
+	di, err := checkDiskSpace(filepath.Dir(outPath))
+	need := uint64(size)>>20 + mergeReserveMB
+	if err != nil || di.AvailMB >= need {
+		return nil
+	}
+	return fmt.Errorf("not merged: only %d MB free on %s, need about %d MB", di.AvailMB, di.Path, need)
+}
+
+// reportKeptArchives prints the host archives that are still on this host.
+func reportKeptArchives(results []HostResult) {
+	var lines []string
+	for _, r := range results {
+		if info, err := os.Stat(r.TempFile); r.Err == nil && err == nil {
+			lines = append(lines, fmt.Sprintf("  %s  (host %s, %d KB)", r.TempFile, r.Host, info.Size()/1024))
+		}
+	}
+	if len(lines) == 0 {
+		return
+	}
+	errorf("%d host archive(s) are not completely in the bundle and stay on this host. Copy them together with the bundle, then delete them:", len(lines))
+	for _, l := range lines {
+		errorf("%s", l)
+	}
+	if globalAnonymizer.enabled {
+		errorf("  These files are not anonymized.")
+	}
 }
 
 // hostTraceResult returns the trace outcome for one merged host: from its
