@@ -112,7 +112,6 @@ weka cluster drive -J
 weka cluster bucket -J
 weka cluster failure-domain -J
 weka cluster task -J
-weka cluster container resources 0 -J
 weka fs -v -J
 weka fs group -J
 weka fs snapshot -v -J

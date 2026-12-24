@@ -2135,3 +2135,24 @@ func TestTerminationSignals(t *testing.T) {
 		}
 	}
 }
+
+// Per-container resources come from "weka local resources"; the cluster form
+// is neither collected nor accepted as an extra command (host is an alias).
+func TestClusterContainerResourcesNotRun(t *testing.T) {
+	specs := append(buildClusterWideCmds(ProfileAll, time.Time{}, time.Time{}), defaultCommands...)
+	for _, c := range append(specs, systemCommands...) {
+		if strings.Contains(c.Cmd, "container resources") || strings.Contains(c.Cmd, "host resources") {
+			t.Errorf("%s runs %q", c.Name, c.Cmd)
+		}
+	}
+	for _, line := range []string{"weka cluster container resources 0", "weka cluster host resources 3 -J"} {
+		if blocked, _ := isBlockedCommand(line); !blocked {
+			t.Errorf("%q accepted as an extra command", line)
+		}
+	}
+	for _, line := range []string{"weka cluster container -v", "weka local resources -C drives0"} {
+		if blocked, reason := isBlockedCommand(line); blocked {
+			t.Errorf("%q refused: %s", line, reason)
+		}
+	}
+}

@@ -1730,7 +1730,6 @@ var defaultCommands = []CommandSpec{
 	{Name: "weka_cluster_bucket", Cmd: "weka cluster bucket -v"},
 	{Name: "weka_cluster_failure_domain", Cmd: "weka cluster failure-domain"},
 	{Name: "weka_cluster_task", Cmd: "weka cluster task"},
-	{Name: "weka_cluster_resources", Cmd: "weka cluster container resources 0"},
 	// ── filesystems & snapshots ────────────────────────────────────
 	{Name: "weka_fs", Cmd: "weka fs -v"},
 	{Name: "weka_fs_group", Cmd: "weka fs group"},
@@ -2477,6 +2476,8 @@ var blockedPrefixes = []string{
 	"weka cluster container deactivate",
 	"weka cluster container remove",
 	"weka cluster container requested-action",
+	"weka cluster container resources", // collected per container by "weka local resources"
+	"weka cluster host resources",
 	"weka cluster drive deactivate",
 	"weka cluster drive remove",
 	"weka local stop",
