@@ -15,10 +15,12 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -418,6 +420,133 @@ func TestRunTraceExtractor_NoShards(t *testing.T) {
 	res, _ := runFakeExtractor(t, writeFakeExtractor(t, "Collecting:\n  0 shards\n  0 histogram files\n", 0, 0), time.Minute)
 	if res.Status != "no_shards" {
 		t.Errorf("got %+v", res)
+	}
+}
+
+// The extractor always adds the last shard from before the window, so a count
+// above zero does not mean that there is trace data for the window.
+func TestTracesForTheWindow(t *testing.T) {
+	now := time.Now().Truncate(time.Second)                        // tar keeps whole seconds
+	before, inside := now.Add(-3*time.Hour), now.Add(-time.Minute) // the window is the last 30 minutes
+	cases := []struct {
+		name          string
+		inRange, prev int
+		newest        time.Time
+		status        string
+		reason        string
+	}{
+		{"before and inside", 3, 2, inside, "ok", ""},
+		{"nothing from before", 3, 0, inside, "partial", "beginning"},
+		{"old shard only", 0, 1, before, "partial", before.UTC().Format(time.RFC3339)},
+		{"one long shard, still written", 0, 1, inside, "ok", ""},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			dir := t.TempDir()
+			var buf bytes.Buffer
+			gw := gzip.NewWriter(&buf)
+			tw := tar.NewWriter(gw)
+			for _, h := range []*tar.Header{
+				{Name: "h1-traces/shards/a.shard", ModTime: before},
+				{Name: "h1-traces/shards/b.shard", ModTime: c.newest},
+				{Name: "h1-traces/histograms/c.shard", ModTime: now},
+				{Name: "h1-traces/metadata.json", ModTime: now},
+			} {
+				h.Mode = 0644
+				_ = tw.WriteHeader(h)
+			}
+			tw.Close()
+			gw.Close()
+			if err := os.WriteFile(filepath.Join(dir, "a.tar.gz"), buf.Bytes(), 0644); err != nil {
+				t.Fatal(err)
+			}
+			script := fmt.Sprintf(`#!/bin/sh
+cat >&2 <<'OUT'
+verbose: /opt/weka/traces: 9 files match glob *.shard
+verbose: /opt/weka/traces: time range [a, b]: %d in-range + %d prev-per-group = %d selected
+verbose: /opt/weka/traces/histograms: time range [a, b]: 7 in-range + 7 prev-per-group = 14 selected
+Collecting:
+  %d shards
+  14 histogram files
+OUT
+cp %s/a.tar.gz host-traces-x.tar.gz
+`, c.inRange, c.prev, c.inRange+c.prev, c.inRange+c.prev, dir)
+			path := filepath.Join(dir, "fake_extractor")
+			if err := os.WriteFile(path, []byte(script), 0755); err != nil {
+				t.Fatal(err)
+			}
+			res, _ := runFakeExtractor(t, path, time.Minute)
+			if res.Status != c.status || !strings.Contains(res.Reason, c.reason) {
+				t.Errorf("got %s %q, want %s with %q", res.Status, res.Reason, c.status, c.reason)
+			}
+			if m, _ := json.Marshal(res); !strings.Contains(string(m), fmt.Sprintf(`"shards_in_window":%d`, c.inRange)) {
+				t.Errorf("no shards_in_window %d in %s", c.inRange, m)
+			}
+		})
+	}
+}
+
+// The journal may start after the window, or have nothing for it.
+func TestJournalOldestEntry(t *testing.T) {
+	oldest := time.Now().Add(-10 * time.Minute).Truncate(time.Second)
+	line := fmt.Sprintf("%d.123456 h1 kernel: up", oldest.Unix())
+	utc := oldest.UTC().Format(time.RFC3339)
+	for _, c := range []struct {
+		name, entries, first string
+		since                time.Duration
+		want, manifest       string
+	}{
+		{"reaches back", "text", line, 5 * time.Minute, "", utc},
+		{"starts too late", "text", line, 8 * time.Hour, "journal starts at", utc},
+		{"nothing in the window", "-- No entries --", line, 5 * time.Minute, "no entries", utc},
+		{"no journal", "-- No entries --", "", 8 * time.Hour, "no journal", ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			dir := stubPath(t, map[string]string{"journalctl": `case "$*" in
+*short-unix*) echo "$*" >> ` + "\"$0.calls\"" + `; [ -n "` + c.first + `" ] && echo "` + c.first + `";;
+*) echo "` + c.entries + `";;
+esac
+exit 0
+`})
+			head, err := exec.LookPath("/usr/bin/head")
+			if err != nil {
+				t.Skip(err)
+			}
+			if err := os.Symlink(head, filepath.Join(dir, "head")); err != nil {
+				t.Fatal(err)
+			}
+			bundle := filepath.Join(t.TempDir(), "b.tar.gz")
+			out, _ := captureOutput(t, func() {
+				if err := writeArchive(bundle, false, ProfileDefault, time.Now().Add(-c.since), time.Time{}, 5*time.Second, 5*time.Second, true, true, nil, nil, nil, "gzip"); err != nil {
+					t.Error(err)
+				}
+			})
+			var warned []string
+			for _, l := range strings.Split(out, "\n") {
+				if strings.Contains(l, "WARN") && strings.Contains(l, "journal") {
+					warned = append(warned, l)
+				}
+			}
+			if c.want == "" && len(warned) > 0 || c.want != "" && (len(warned) != 1 || !strings.Contains(warned[0], c.want)) {
+				t.Errorf("want one warning with %q, got %q", c.want, warned)
+			}
+			var m struct {
+				Oldest string `json:"journal_oldest"`
+			}
+			files, _ := bundleEntries(t, bundle)
+			for name, data := range files {
+				if strings.HasSuffix(name, "collection_manifest.json") {
+					_ = json.Unmarshal([]byte(data), &m)
+				}
+			}
+			if m.Oldest != c.manifest {
+				t.Errorf("journal_oldest is %q, want %q", m.Oldest, c.manifest)
+			}
+			calls, _ := os.ReadFile(filepath.Join(dir, "journalctl.calls"))
+			if !strings.Contains(string(calls), "--system") {
+				t.Errorf("user journals are not left out: %q", calls)
+			}
+		})
 	}
 }
 
@@ -3301,6 +3430,7 @@ func stubPath(t *testing.T, scripts map[string]string) string {
 		}
 	}
 	t.Setenv("PATH", dir)
+	wekaStatus = sync.OnceValues(runWekaStatus) // another weka, another answer
 	return dir
 }
 
@@ -4379,4 +4509,303 @@ func TestInterruptedStaging(t *testing.T) {
 	waitFor(t, "the copy", exists(filepath.Join(dir, "zero")))
 	_ = cmd.Process.Signal(syscall.SIGTERM)
 	checkStopped(t, cmd, &out, "", filepath.Join(dir, "*"))
+}
+
+// ── honest results ───────────────────────────────────────────────────────────
+
+// loginWeka is a weka that notes its calls in log and knows the container
+// drives0. status is what it does for commands that talk to the cluster.
+func loginWeka(log, status string) string {
+	return `echo "$*" >> ` + log + `
+case "$*" in
+"local ps -v -J") echo '[{"name":"drives0"}]';;
+local*|version*) echo "ok $*";;
+*) ` + status + `;;
+esac
+`
+}
+
+const noLogin = `echo "login required" >&2; exit 41`
+
+// clusterCalls returns the calls noted by loginWeka that talked to the cluster.
+func clusterCalls(t *testing.T, log string) (calls []string) {
+	t.Helper()
+	b, err := os.ReadFile(log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, l := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+		if !strings.HasPrefix(l, "local") && !strings.HasPrefix(l, "version") {
+			calls = append(calls, l)
+		}
+	}
+	return calls
+}
+
+// runToEnd runs the program with args and returns its exit code and output.
+func runToEnd(t *testing.T, args ...string) (code int, console string) {
+	t.Helper()
+	cmd, out := startRun(t, args...)
+	_ = cmd.Wait()
+	return cmd.ProcessState.ExitCode(), out.String()
+}
+
+// Without a login a run asks the cluster once, says so once, and still
+// collects what needs no login.
+func TestRunWithoutLogin(t *testing.T) {
+	for name, args := range map[string][]string{
+		"local":     {"--local"},
+		"node":      {"--local", "--node-only"},
+		"cluster":   nil,
+		"host":      {"--host", "h1"},
+		"ids":       {"--container-id", "1"},
+		"anonymize": {"--local", "--anonymize"},
+		"perf":      {"--local", "--profile", "perf"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			calls, bundle := filepath.Join(dir, "calls"), filepath.Join(dir, "b.tar.gz")
+			stubPath(t, map[string]string{"weka": loginWeka(calls, noLogin), "ssh": "exit 255\n"})
+			_, console := runToEnd(t, append(args, "--force", "--output", bundle)...)
+			if got := clusterCalls(t, calls); len(got) != 1 {
+				t.Errorf("want one call that needs a login, got %d: %q", len(got), got)
+			}
+			if n := strings.Count(console, "no WEKA login"); n < 1 || strings.Count(console, "'weka user login'") != 1 {
+				t.Errorf("want the login named once:\n%s", console)
+			}
+			files, err := bundleEntries(t, bundle)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for f, want := range map[string]bool{"cluster/weka/weka_version.txt": name != "node", "cluster/weka/weka_cfgdump.txt": name != "node", "cluster/weka/weka_alerts.txt": false} {
+				if _, ok := files[f]; ok != want {
+					t.Errorf("%s: want %v, got %v", f, want, ok)
+				}
+			}
+			if name == "host" {
+				if !strings.Contains(files["cluster_summary.json"], `"skip_reason": "no WEKA login on this host"`) {
+					t.Errorf("summary: %s", files["cluster_summary.json"])
+				}
+				return
+			}
+			var m HostManifest
+			if err := json.Unmarshal([]byte(files["collection_manifest.json"]), &m); err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(files["collection_manifest.json"], `"weka_no_auth": true`) || m.WekaDown {
+				t.Errorf("manifest: %s", files["collection_manifest.json"])
+			}
+		})
+	}
+}
+
+// If "weka status" fails for another reason, the commands that only need the
+// local agent still run, and the bundle and the end of the output say that the
+// WEKA data is missing.
+func TestRunWithWekaDown(t *testing.T) {
+	dir := t.TempDir()
+	calls, bundle := filepath.Join(dir, "calls"), filepath.Join(dir, "b.tar.gz")
+	stubPath(t, map[string]string{"weka": loginWeka(calls, `echo "no answer" >&2; exit 1`)})
+	code, console := runToEnd(t, "--local", "--force", "--output", bundle)
+	files, _ := bundleEntries(t, bundle)
+	host, _ := os.Hostname()
+	for _, f := range []string{"weka_local_ps", "weka_local_status"} {
+		if !strings.Contains(files["hosts/"+host+"/weka/"+f+".txt"], "ok local") {
+			t.Errorf("%s missing", f)
+		}
+	}
+	if m := files["collection_manifest.json"]; !strings.Contains(m, `"weka_down": true`) || strings.Contains(m, "weka_no_auth") {
+		t.Errorf("manifest: %s", m)
+	}
+	_, end, _ := strings.Cut(console, "Collection complete")
+	if code != 0 || !strings.Contains(end, "WEKA:     not available") {
+		t.Errorf("exit %d, end of the output: %s", code, end)
+	}
+	if got := clusterCalls(t, calls); len(got) != 1 {
+		t.Errorf("want one status call, got %q", got)
+	}
+}
+
+// The summary and the end of a cluster run name the hosts whose archive holds
+// no WEKA data, and count what failed.
+func TestSummaryNamesIncompleteHosts(t *testing.T) {
+	stubPath(t, map[string]string{"weka": `[ "$1" = alerts ] && exit 3; echo ok` + "\n"})
+	results, _ := tempHostArchives(t, 10, "h1", "h2", "h3")
+	for i, m := range []string{
+		`{"hostname":"h1","failed_commands":2,"failed_files":1}`,
+		`{"hostname":"h2","weka_down":true}`,
+		`{"hostname":"h3","weka_no_auth":true,"skipped_commands":4,"not_root":true}`,
+	} {
+		var buf bytes.Buffer
+		gw := gzip.NewWriter(&buf)
+		tw := tar.NewWriter(gw)
+		_ = tw.WriteHeader(&tar.Header{Name: "old/collection_manifest.json", Mode: 0644, Size: int64(len(m))})
+		_, _ = tw.Write([]byte(m))
+		tw.Close()
+		gw.Close()
+		_ = os.WriteFile(results[i].TempFile, buf.Bytes(), 0600)
+	}
+	out := filepath.Join(t.TempDir(), "b.tar.gz")
+	var merged int
+	var err error
+	console, _ := captureOutput(t, func() { merged, err = mergeHosts(out, results, "gzip") })
+	if merged != 3 || err != nil {
+		t.Errorf("merged %d, %v", merged, err)
+	}
+	files, _ := bundleEntries(t, out)
+	var got struct {
+		Succeeded int                       `json:"succeeded"`
+		Hosts     map[string]map[string]any `json:"host_status"`
+		Cluster   map[string]any            `json:"cluster_commands"`
+	}
+	if err := json.Unmarshal([]byte(files["cluster_summary.json"]), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Succeeded != 3 {
+		t.Errorf("succeeded means that the archive arrived, got %d", got.Succeeded)
+	}
+	for host, want := range map[string]map[string]any{
+		"h1": {"failed_commands": 2.0, "failed_files": 1.0},
+		"h2": {"failed_commands": 0.0, "failed_files": 0.0, "weka_down": true},
+		"h3": {"failed_commands": 0.0, "failed_files": 0.0, "weka_no_auth": true, "skipped_commands": 4.0, "not_root": true},
+	} {
+		if !reflect.DeepEqual(got.Hosts[host], want) {
+			t.Errorf("%s: got %v, want %v", host, got.Hosts[host], want)
+		}
+	}
+	if n, _ := got.Cluster["total"].(float64); n < 30 || got.Cluster["failed"] != 1.0 {
+		t.Errorf("cluster commands: %v", got.Cluster)
+	}
+	_, end, _ := strings.Cut(console, "Cluster collection complete")
+	if !strings.Contains(end, "h2 (WEKA not available)") || !strings.Contains(end, "h3 (no WEKA login, 4 commands skipped)") || strings.Contains(end, "h1") {
+		t.Errorf("end of the output: %s", end)
+	}
+}
+
+// A run that is not root says so, because files it cannot see are missing
+// without an error.
+func TestNotRootIsReported(t *testing.T) {
+	defer func(v bool) { notRoot = v }(notRoot)
+	stubPath(t, map[string]string{"weka": "echo ok\n"})
+	for _, v := range []bool{true, false} {
+		notRoot = v
+		out := filepath.Join(t.TempDir(), "b.tar.gz")
+		console, _ := captureOutput(t, func() {
+			_ = writeArchive(out, false, ProfileDefault, time.Now().Add(-time.Minute), time.Time{}, 5*time.Second, 5*time.Second, true, true, nil, nil, nil, "gzip")
+		})
+		files, _ := bundleEntries(t, out)
+		if strings.Contains(files["collection_manifest.json"], `"not_root": true`) != v {
+			t.Errorf("notRoot=%v: %s", v, files["collection_manifest.json"])
+		}
+		begin, end, _ := strings.Cut(console, "Collection complete")
+		if strings.Contains(begin, "not running as root") != v || strings.Contains(end, "not root") != v {
+			t.Errorf("notRoot=%v: %s", v, console)
+		}
+	}
+}
+
+// A tool or module that a host does not have is no failure.
+func TestOptionalSystemCommands(t *testing.T) {
+	optional := map[string]bool{}
+	for _, s := range systemCommands {
+		optional[s.Name] = s.NodeOptional
+	}
+	for _, name := range []string{"netstat_all", "lshw_network", "modinfo_mlx5_core", "modinfo_ice"} {
+		if !optional[name] {
+			t.Errorf("%s is not optional", name)
+		}
+	}
+}
+
+// threeHosts is a weka with a login on a cluster with the backend h1, the
+// backend h2 whose containers are all DOWN, and the client c1, also DOWN.
+const threeHosts = `case "$*" in
+*id,ips) printf '0 192.0.2.1, 192.0.2.11\n1 192.0.2.2\n2 192.0.2.2\n3 192.0.2.3\n';;
+*id,hostname) printf '0 h1\n1 h2\n2 h2\n3 c1\n';;
+*id,status) printf '0 UP\n1 DOWN\n2 DOWN\n3 DOWN\n';;
+*id,mode) printf '0 backend\n1 backend\n2 backend\n3 client\n';;
+"cloud status") printf 'url: https://home.example.com\nregistration: registered\n';;
+*) echo ok;;
+esac
+`
+
+// Hosts without a container that is UP are named and not contacted.
+func TestDownHostsAreNamed(t *testing.T) {
+	for _, c := range []struct {
+		args []string
+		want []string
+	}{
+		{nil, []string{"h2 (192.0.2.2)"}},
+		{[]string{"--clients"}, []string{"h2 (192.0.2.2)", "c1 (192.0.2.3)"}},
+		{[]string{"--container-id", "0"}, nil},
+	} {
+		dir := t.TempDir()
+		ssh, bundle := filepath.Join(dir, "ssh"), filepath.Join(dir, "b.tar.gz")
+		stubPath(t, map[string]string{"weka": threeHosts, "ssh": "echo \"$*\" >> " + ssh + "\nexit 255\n"})
+		_, console := runToEnd(t, append(c.args, "--force", "--output", bundle)...)
+		files, _ := bundleEntries(t, bundle)
+		var summary struct {
+			Down []string `json:"skipped_down_hosts"`
+		}
+		if err := json.Unmarshal([]byte(files["cluster_summary.json"]), &summary); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(summary.Down, c.want) {
+			t.Errorf("%v: summary: got %q, want %q", c.args, summary.Down, c.want)
+		}
+		begin, end, _ := strings.Cut(console, "Cluster collection complete")
+		for _, h := range c.want {
+			if !strings.Contains(begin, h) || !strings.Contains(end, h) {
+				t.Errorf("%v: %s not named at the start and the end:\n%s", c.args, h, console)
+			}
+		}
+		if strings.Contains(begin, "--host <ip>") != (c.want != nil) {
+			t.Errorf("%v: %s", c.args, console)
+		}
+		if b, _ := os.ReadFile(ssh); !strings.Contains(string(b), "192.0.2.1 ") || strings.Contains(string(b), "192.0.2.2") || strings.Contains(string(b), "192.0.2.3") {
+			t.Errorf("%v: ssh went to %s", c.args, b)
+		}
+	}
+}
+
+func TestDownHostsText(t *testing.T) {
+	defer func() { skippedDownHosts = nil }()
+	for i := 0; i < 12; i++ {
+		skippedDownHosts = append(skippedDownHosts, fmt.Sprintf("h%d", i))
+	}
+	if got := downHostsText(); got != "12 host(s) without a container that is UP: h0, h1, h2, h3, h4, h5, h6, h7, h8, h9 and 2 more" {
+		t.Error(got)
+	}
+}
+
+// A cluster run that finds no hosts collects this host, but it is no success.
+func TestDiscoveryFailureExitsNonZero(t *testing.T) {
+	bundle := filepath.Join(t.TempDir(), "b.tar.gz")
+	stubPath(t, map[string]string{"weka": "[ \"$1\" = cluster ] && echo 'no answer' >&2 && exit 1; echo ok\n"})
+	code, console := runToEnd(t, "--force", "--output", bundle)
+	files, _ := bundleEntries(t, bundle)
+	if m := files["collection_manifest.json"]; code != 1 || !strings.Contains(m, `"cluster_fallback_reason": "weka cluster container failed: no answer"`) {
+		t.Errorf("exit %d, manifest: %s", code, m)
+	}
+	if _, end, _ := strings.Cut(console, "Collection complete"); !strings.Contains(end, "only this host was collected") {
+		t.Errorf("end of the output: %s", end)
+	}
+	if _, ok := files["cluster/weka/weka_alerts.txt"]; !ok {
+		t.Error("the bundle of this host is not complete")
+	}
+}
+
+// Hosts that are not tried because the first one cannot be reached count as
+// failed.
+func TestUploadWithoutSSHAccess(t *testing.T) {
+	stubPath(t, map[string]string{"weka": threeHosts, "ssh": "echo 'Permission denied' >&2\nexit 255\n"})
+	code, console := runToEnd(t, "--force", "--upload", "--host", "h1", "--host", "h2", "--output", filepath.Join(t.TempDir(), "b.tar.gz"))
+	// The upload of this host fails too: it is no WEKA host.
+	if code != 1 || !strings.Contains(console, "3 total, 0 uploaded, 3 failed") {
+		t.Errorf("exit %d:\n%s", code, console)
+	}
+	_, end, _ := strings.Cut(console, "  Failed:")
+	if !strings.Contains(end, "h1") || !strings.Contains(end, "h2") {
+		t.Errorf("hosts not named: %s", end)
+	}
 }
