@@ -137,7 +137,7 @@ Flags:
   --clients            Include client nodes in cluster collection (default: backends only)
   --clients-only       Collect from client nodes only (skip backends)
   --extra-commands     Run extra commands from /opt/weka/weka-log-collector/extra-commands
-  --cmd-timeout        Timeout per command (default: 120s)
+  --cmd-timeout        Time limit per command (default: 120s); the command and everything it started are stopped
   --cluster-cmd-workers  Max parallel non-stats cluster-wide weka commands, 1–16 (default: 8; weka stats are always capped at 2 regardless)
   --verbose            Print detailed progress for every file and command
   --version            Print version and exit
@@ -244,9 +244,9 @@ Use `--container-id` to scope to specific nodes, `--clients` to include client n
 
 > **Note:** `--clients` and `--clients-only` can significantly increase collection size — each client host adds roughly the same log volume as a backend. Only use it when investigating a client-side issue (e.g. Kubernetes/CSI clients, NFS/SMB clients). For most support cases, leave it off.
 
-> **Failed hosts:** every discovered host is listed in the bundle. A host that could not be deployed to or collected from gets `hosts/<host>/COLLECTION_FAILED.txt` and an entry in `failed_hosts` / `failed_reasons` in `cluster_summary.json`. The run exits non-zero (1) when no host could be collected; a partial run still exits 0, so check the summary. An archive that arrives cut off or damaged also counts as a failed host: what can be read of it is merged, `COLLECTION_FAILED.txt` names the file in which it ends, and the run keeps the archive and exits 1.
+> **Failed hosts:** every discovered host is listed in the bundle. A host that could not be deployed to or collected from gets `hosts/<host>/COLLECTION_FAILED.txt` and an entry in `failed_hosts` / `failed_reasons` in `cluster_summary.json`. The run exits non-zero (1) when no host could be collected; a partial run still exits 0, so check the summary. A host that does not answer any more during its run is given up after about 2 minutes. An archive that arrives cut off or damaged also counts as a failed host: what can be read of it is merged, `COLLECTION_FAILED.txt` names the file in which it ends, and the run keeps the archive and exits 1.
 
-> **Signal handling:** If you press Ctrl+C during cluster collection, the tool will SSH to all active remote nodes, kill any running collection processes, and clean up the temporary binary before exiting.
+> **Stopping a run:** Ctrl+C, SIGTERM, a closed terminal or lost SSH session (unless started with `nohup`), and an output that nobody reads any more (for example after `| head`) stop the run. It stops its commands, stops the collector on every host it was copied to, and removes the copied binaries, all temporary files and the unfinished bundle. Then it exits 1. This can take up to a minute; a second Ctrl+C does not cut it short. Hosts that could not be cleaned up are named. Without `--upload`, a node also stops by itself when the connection to the collecting host is gone, for example because that process was killed.
 
 ### Large clusters (50+ nodes)
 
@@ -545,7 +545,7 @@ weka-log-collector --start-time -2h --upload
 weka-log-collector --local --upload
 ```
 
-A failed upload exits non-zero (1) for `--local --upload` and `k8s --upload`, and for cluster `--upload` when no node uploaded; the local bundle is kept. With `--collect-traces`, each node gets extra time (`--trace-timeout` plus 75 minutes) for the trace step and for uploading the larger archive (about 1 GB at the uploader's own pace), and its trace outcome is printed as it finishes.
+A failed upload exits non-zero (1) for `--local --upload` and `k8s --upload`, and for cluster `--upload` when no node uploaded; the local bundle is kept. If a cluster run with `--upload` is stopped, or a node reaches its time limit, the node removes its own bundle. With `--collect-traces`, each node gets extra time (`--trace-timeout` plus 75 minutes) for the trace step and for uploading the larger archive (about 1 GB at the uploader's own pace), and its trace outcome is printed as it finishes.
 
 You can also upload a previously collected file:
 

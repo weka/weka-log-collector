@@ -16,7 +16,10 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"slices"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -556,16 +559,15 @@ func TestRemoteKillCommand(t *testing.T) {
 	cmd := remoteKillCommand("/opt/weka/weka-log-collector/weka-log-collector-123")
 	tePat := pkillSelfSafePattern(remoteTraceExtractorPath()) + "( |$)"
 	for _, want := range []string{
-		"pkill -f '[w]eka-log-collector-123( |$)'",
-		"pkill -f '" + tePat + "'",
-		"rm -f /opt/weka/weka-log-collector/[w]eka-log-collector-123 " + pkillSelfSafePattern(remoteTraceExtractorPath()),
+		"[w]eka-log-collector-123( |$)|" + tePat,
+		"rm -f " + remoteDeployPrefix() + "-* /opt/weka/weka-log-collector/[w]eka-log-collector-123 " + pkillSelfSafePattern(remoteTraceExtractorPath()),
 	} {
 		if !strings.Contains(cmd, want) {
 			t.Errorf("kill command %q missing %q", cmd, want)
 		}
 	}
-	if remoteNeedsSudo() && !strings.Contains(cmd, `sudo sh -c "rm -f `) {
-		t.Errorf("non-root cleanup must run the glob rm in a root shell: %q", cmd)
+	if remoteNeedsSudo() && !strings.HasPrefix(cmd, `'sudo' 'sh' '-c' `) {
+		t.Errorf("a non-root cleanup must run in a root shell: %q", cmd)
 	}
 	// The pkill patterns must not match their own command line, must match
 	// the real process, and must not match a longer PID.
@@ -1173,6 +1175,11 @@ func TestRemoteFailure(t *testing.T) {
 	if err := remoteFailure(255, "ssh: connect to host x port 22: Connection refused\n"); !strings.HasPrefix(err.Error(), "SSH failed (exit 255): ssh: connect") {
 		t.Errorf("got %v", err)
 	}
+	for _, stderr := range []string{"", "weka-log-collector " + version + "\nProfile: default\n[traces] running\n"} {
+		if err := remoteFailure(255, stderr); !strings.HasPrefix(err.Error(), "ssh connection lost") {
+			t.Errorf("%q: got %v", stderr, err)
+		}
+	}
 	if err := remoteFailure(2, "a\nlast line\n"); err.Error() != "remote run failed (exit 2): last line" {
 		t.Errorf("got %v", err)
 	}
@@ -1653,7 +1660,7 @@ func TestRemoteRunTimeout(t *testing.T) {
 		// remoteRun, used by both remote paths, puts the same limit into
 		// the remote timeout(1) command.
 		limit, cmd := remoteRun("h", "/opt/x/wlc", "true", base, c.upload)
-		if want := fmt.Sprintf("timeout %d ", int(c.want.Seconds())); limit != c.want || !strings.Contains(cmd, want) {
+		if want := fmt.Sprintf("timeout -k 60 %d ", int(c.want.Seconds())); limit != c.want || !strings.Contains(cmd, want) {
 			t.Errorf("remoteRun upload=%v: limit %s, command %q, want %q", c.upload, limit, cmd, want)
 		}
 	}
@@ -1661,12 +1668,21 @@ func TestRemoteRunTimeout(t *testing.T) {
 	traceTimeout = 15 * time.Minute
 	from, to := time.Unix(1764320400, 0), time.Unix(1764322200, 0)
 	limit, cmd := collectRemoteCommand("h", "/opt/x/wlc", "default", from, to, nil, base)
-	if want := base + 30*time.Minute; limit != want || !strings.Contains(cmd, fmt.Sprintf("timeout %d ", int(want.Seconds()))) || !strings.Contains(cmd, "'--output' '-'") {
+	if want := base + 30*time.Minute; limit != want || !strings.Contains(cmd, fmt.Sprintf("timeout -k 60 %d ", int(want.Seconds()))) || !strings.Contains(cmd, "'--output' '-'") {
 		t.Errorf("collectRemoteCommand: limit %s, command %q", limit, cmd)
 	}
 	limit, cmd = uploadRemoteCommand("h", "/opt/x/wlc", "default", from, to, nil, 7, "gzip", base)
-	if want := base + 15*time.Minute + traceUploadAllowance; limit != want || !strings.Contains(cmd, fmt.Sprintf("timeout %d ", int(want.Seconds()))) || !strings.Contains(cmd, "--upload") {
+	if want := base + 15*time.Minute + traceUploadAllowance; limit != want || !strings.Contains(cmd, fmt.Sprintf("timeout -k 60 %d ", int(want.Seconds()))) || !strings.Contains(cmd, "--upload") {
 		t.Errorf("uploadRemoteCommand: limit %s, command %q", limit, cmd)
+	}
+	// The limit runs as root, like the collector.
+	saved := sshUserOverride
+	defer func() { sshUserOverride = saved }()
+	for user, want := range map[string]string{"root": "EXIT; timeout -k", "ubuntu": "EXIT; sudo timeout -k"} {
+		sshUserOverride = user
+		if _, cmd := remoteRun("h", "/opt/x/wlc", "wlc", base, false); !strings.Contains(cmd, want) || strings.Contains(cmd, "sudo wlc") {
+			t.Errorf("%s: want %q in %q", user, want, cmd)
+		}
 	}
 	// --trace-timeout is bounded, so the doubled limit cannot overflow.
 	for d, ok := range map[time.Duration]bool{
@@ -1919,7 +1935,7 @@ func TestTraceStepTerminated(t *testing.T) {
 	if os.Getenv("WLC_TEST_TRACE_SIG") == "child" {
 		resolvedTraceExtractorPath = os.Getenv("WLC_TEST_EXTRACTOR")
 		traceTimeout = time.Minute
-		startEarlySignalHandler(false)
+		startSignalHandler()
 		runTraceExtractor(tar.NewWriter(io.Discard), "root", "h1", time.Now().Add(-time.Minute), time.Now())
 		// A real run keeps collecting after the trace step; the handler,
 		// which unblocked the step by killing the extractor, exits first.
@@ -2037,49 +2053,35 @@ func TestRemoteTraceLine(t *testing.T) {
 	}
 }
 
-func TestEarlySignalHandler(t *testing.T) {
-	switch os.Getenv("WLC_TEST_EARLY_SIG") {
-	case "handle", "handover":
-		path := os.Getenv("WLC_TEST_EARLY_FILE")
+// Each termination signal runs the exit cleanups and ends the run with exit 1.
+func TestSignalHandler(t *testing.T) {
+	if path := os.Getenv("WLC_TEST_SIGNAL"); path != "" {
 		addExitCleanup(func() { os.Remove(path) })
-		startEarlySignalHandler(false)
-		if os.Getenv("WLC_TEST_EARLY_SIG") == "handover" {
-			stopEarlySignalHandler()
-		}
+		startSignalHandler()
 		_ = os.WriteFile(path+".ready", nil, 0644)
-		time.Sleep(10 * time.Second)
+		time.Sleep(time.Minute)
 		os.Exit(7) // not reached when the signal is handled
 	}
-	for _, mode := range []string{"handle", "handover"} {
-		dir := t.TempDir()
-		path := filepath.Join(dir, "copy")
+	for _, sig := range []os.Signal{os.Interrupt, syscall.SIGTERM, syscall.SIGHUP} {
+		path := filepath.Join(t.TempDir(), "copy")
 		_ = os.WriteFile(path, []byte("x"), 0755)
-		cmd := exec.Command(os.Args[0], "-test.run=^TestEarlySignalHandler$")
-		cmd.Env = append(os.Environ(), "WLC_TEST_EARLY_SIG="+mode, "WLC_TEST_EARLY_FILE="+path)
+		cmd := exec.Command(os.Args[0], "-test.run=^TestSignalHandler$")
+		cmd.Env = append(os.Environ(), "WLC_TEST_SIGNAL="+path)
+		var out bytes.Buffer
+		cmd.Stderr = &out
 		if err := cmd.Start(); err != nil {
 			t.Fatal(err)
 		}
-		for i := 0; i < 100; i++ {
-			if _, err := os.Stat(path + ".ready"); err == nil {
-				break
-			}
-			time.Sleep(50 * time.Millisecond)
+		waitFor(t, "the child", func() bool { _, err := os.Stat(path + ".ready"); return err == nil })
+		_ = cmd.Process.Signal(sig)
+		if err := cmd.Wait(); cmd.ProcessState.ExitCode() != 1 {
+			t.Errorf("%v: want exit 1, got %v", sig, err)
 		}
-		_ = cmd.Process.Signal(os.Interrupt)
-		err := cmd.Wait()
-		_, statErr := os.Stat(path)
-		switch mode {
-		case "handle":
-			var exitErr *exec.ExitError
-			if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 || !os.IsNotExist(statErr) {
-				t.Errorf("handle: want exit 1 and copy removed, got err=%v copyErr=%v", err, statErr)
-			}
-		case "handover":
-			// After stopEarlySignalHandler the early handler must not act:
-			// the default SIGINT action ends the process, the file stays.
-			if err == nil || statErr != nil {
-				t.Errorf("handover: want default signal exit with the file kept, got err=%v copyErr=%v", err, statErr)
-			}
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Errorf("%v: copy not removed: %v", sig, err)
+		}
+		if !strings.Contains(out.String(), "Stopping the run: "+sig.String()) {
+			t.Errorf("%v: no reason given:\n%s", sig, out.String())
 		}
 	}
 }
@@ -2107,72 +2109,12 @@ func TestRunK8sMode_UploadFailureExitCode(t *testing.T) {
 	}
 }
 
-func TestUploadSignalSetup_UnderClusterHandler(t *testing.T) {
-	// Under the cluster handler the upload must not install its own handler
-	// (it would exit before the remote collectors are killed); it registers
-	// its cleanup for the cluster handler to run instead.
-	clusterSignalHandler.Store(true)
-	defer clusterSignalHandler.Store(false)
-	exitCleanupsMu.Lock()
-	before := len(exitCleanups)
-	exitCleanupsMu.Unlock()
-	ran := false
-	undo := uploadSignalSetup(func() { ran = true })
-	undo()
-	exitCleanupsMu.Lock()
-	added := exitCleanups[before:]
-	exitCleanups = exitCleanups[:before]
-	exitCleanupsMu.Unlock()
-	if len(added) != 1 {
-		t.Fatalf("want the cleanup registered once, got %d", len(added))
-	}
-	added[0]()
-	if !ran {
-		t.Errorf("registered cleanup is not the upload's")
-	}
-}
-
-func TestUploadSignalSetup_OwnHandler(t *testing.T) {
-	if path := os.Getenv("WLC_TEST_UPLOAD_SIG"); path != "" {
-		// As in a run: the early handler first, then the upload handler
-		// takes over. Every termination signal must stay handled.
-		startEarlySignalHandler(false)
-		undo := uploadSignalSetup(func() { os.Remove(path) })
-		defer undo()
-		_ = os.WriteFile(path+".ready", nil, 0644)
-		time.Sleep(10 * time.Second)
-		os.Exit(7)
-	}
-	for _, sig := range []os.Signal{os.Interrupt, syscall.SIGTERM, syscall.SIGHUP} {
-		dir := t.TempDir()
-		path := filepath.Join(dir, "staged")
-		_ = os.WriteFile(path, []byte("x"), 0644)
-		cmd := exec.Command(os.Args[0], "-test.run=^TestUploadSignalSetup_OwnHandler$")
-		cmd.Env = append(os.Environ(), "WLC_TEST_UPLOAD_SIG="+path)
-		if err := cmd.Start(); err != nil {
-			t.Fatal(err)
-		}
-		for i := 0; i < 100; i++ {
-			if _, err := os.Stat(path + ".ready"); err == nil {
-				break
-			}
-			time.Sleep(50 * time.Millisecond)
-		}
-		_ = cmd.Process.Signal(sig)
-		err := cmd.Wait()
-		var exitErr *exec.ExitError
-		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
-			t.Errorf("%v: want exit 1 from the upload handler, got %v", sig, err)
-		}
-		if _, statErr := os.Stat(path); !os.IsNotExist(statErr) {
-			t.Errorf("%v: staged file not cleaned up", sig)
-		}
-	}
-}
-
 // Under nohup SIGHUP stays ignored; otherwise every handler takes it.
 func TestTerminationSignals(t *testing.T) {
 	if os.Getenv("WLC_TEST_TERMSIGS") == "child" {
+		if !slices.Contains(terminationSignals(), os.Signal(syscall.SIGPIPE)) {
+			os.Exit(12)
+		}
 		for _, s := range terminationSignals() {
 			if s == syscall.SIGHUP {
 				os.Exit(10)
@@ -3949,4 +3891,492 @@ func TestLowTempSpaceIsNamed(t *testing.T) {
 			t.Errorf("low=%v: host error %v", low, host.Err)
 		}
 	}
+}
+
+// ── stopping a run ───────────────────────────────────────────────────────────
+
+// TestMain turns the test binary into the program itself for the tests that
+// need a whole run (see startRun).
+func TestMain(m *testing.M) {
+	if os.Getenv("WLC_TEST_MAIN") != "" {
+		main()
+		os.Exit(0)
+	}
+	os.Exit(m.Run())
+}
+
+// startRun starts the program with args. Its output is in out after Wait.
+func startRun(t *testing.T, args ...string) (cmd *exec.Cmd, out *bytes.Buffer) {
+	t.Helper()
+	cmd, out = exec.Command(os.Args[0], args...), &bytes.Buffer{}
+	cmd.Env = append(os.Environ(), "WLC_TEST_MAIN=1")
+	cmd.Stderr = out
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cmd.Process.Kill() })
+	return cmd, out
+}
+
+// waitFor polls until cond is true.
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	for end := time.Now().Add(time.Minute); !cond(); time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatalf("still waiting for %s", what)
+		}
+	}
+}
+
+// sleeper is a shell command that notes its PID in file and then hangs.
+func sleeper(file string) string {
+	return "sh -c 'echo $$ >> " + file + "; exec /bin/sleep 300'"
+}
+
+// runningPIDs returns the PIDs noted in file whose process is still there. A
+// process that was just killed gets a moment to disappear; the rest is killed.
+func runningPIDs(t *testing.T, file string) (running []int) {
+	t.Helper()
+	b, _ := os.ReadFile(file)
+	end := time.Now().Add(5 * time.Second)
+	for _, f := range strings.Fields(string(b)) {
+		pid, err := strconv.Atoi(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for syscall.Kill(pid, 0) == nil && time.Now().Before(end) {
+			time.Sleep(20 * time.Millisecond)
+		}
+		if syscall.Kill(pid, 0) == nil {
+			running = append(running, pid)
+			_ = syscall.Kill(pid, syscall.SIGKILL)
+		}
+	}
+	return running
+}
+
+// The time limit stops the whole pipeline, and the error says so.
+func TestCommandTimeLimit(t *testing.T) {
+	pids := filepath.Join(t.TempDir(), "pids")
+	done := make(chan CommandResult, 1)
+	go func() {
+		res, _ := runCommand(CommandSpec{Name: "x", Cmd: sleeper(pids) + " | cat"}, time.Second)
+		done <- res
+	}()
+	select {
+	case res := <-done:
+		if res.Error != "timed out after 1s" {
+			t.Errorf("got error %q", res.Error)
+		}
+	case <-time.After(30 * time.Second):
+		t.Error("runCommand still waits for the pipeline")
+	}
+	if left := runningPIDs(t, pids); len(left) > 0 {
+		t.Errorf("still running: %v", left)
+	}
+}
+
+// No command survives the end of the run, also none that starts at that
+// moment.
+func TestExitStopsStartingCommands(t *testing.T) {
+	if pids := os.Getenv("WLC_TEST_PIDS"); pids != "" {
+		for i := 0; i < 8; i++ {
+			go func() {
+				for {
+					runCommand(CommandSpec{Cmd: "true"}, time.Minute)
+					go runCommand(CommandSpec{Cmd: sleeper(pids)}, time.Minute)
+				}
+			}()
+		}
+		time.Sleep(200 * time.Millisecond)
+		exitProcess(1)
+	}
+	pids := filepath.Join(t.TempDir(), "pids")
+	cmd := exec.Command(os.Args[0], "-test.run=^TestExitStopsStartingCommands$")
+	cmd.Env = append(os.Environ(), "WLC_TEST_PIDS="+pids)
+	if out, _ := cmd.CombinedOutput(); cmd.ProcessState.ExitCode() != 1 || bytes.Contains(out, []byte("DATA RACE")) {
+		t.Errorf("want exit 1 and no data race, got %v\n%s", cmd.ProcessState, out)
+	}
+	if left := runningPIDs(t, pids); len(left) > 0 {
+		t.Errorf("still running: %v", left)
+	}
+}
+
+// Whoever ends the run first does the cleanup to its end and sets the exit code.
+func TestExitProcessWaitsForCleanup(t *testing.T) {
+	if path := os.Getenv("WLC_TEST_EXIT_TWICE"); path != "" {
+		var began atomic.Bool
+		addExitCleanup(func() {
+			if began.CompareAndSwap(false, true) {
+				go exitProcess(0)
+				time.Sleep(300 * time.Millisecond)
+				os.Remove(path)
+			}
+		})
+		exitProcess(1)
+	}
+	path := filepath.Join(t.TempDir(), "file")
+	_ = os.WriteFile(path, nil, 0600)
+	cmd := exec.Command(os.Args[0], "-test.run=^TestExitProcessWaitsForCleanup$")
+	cmd.Env = append(os.Environ(), "WLC_TEST_EXIT_TWICE="+path)
+	if out, err := cmd.CombinedOutput(); cmd.ProcessState.ExitCode() != 1 {
+		t.Errorf("want exit 1, got %v\n%s", err, out)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Errorf("the cleanup was cut short: %v", err)
+	}
+}
+
+// A run that is interrupted while a command hangs stops the command, removes
+// its bundle and does not go on.
+func TestInterruptedRun(t *testing.T) {
+	dir := t.TempDir()
+	pids, out := filepath.Join(dir, "pids"), filepath.Join(dir, "b.tar.gz")
+	bin := stubPath(t, map[string]string{"weka": "[ \"$1\" = status ] && exit 0\nexec " + sleeper(pids) + "\n"})
+	cmd, console := startRun(t, "--local", "--node-only", "--output", out)
+	waitFor(t, "the first weka command in "+bin, func() bool { _, err := os.Stat(pids); return err == nil })
+	_ = cmd.Process.Signal(os.Interrupt)
+	if err := cmd.Wait(); cmd.ProcessState.ExitCode() != 1 {
+		t.Errorf("want exit 1, got %v", err)
+	}
+	if left := runningPIDs(t, pids); len(left) > 0 {
+		t.Errorf("still running: %v", left)
+	}
+	if _, err := os.Stat(out); !os.IsNotExist(err) {
+		t.Errorf("bundle not removed: %v", err)
+	}
+	_, after, _ := strings.Cut(console.String(), "Stopping the run: interrupt\n")
+	if after != "" || !strings.Contains(console.String(), "Stopping the run") {
+		t.Errorf("the run went on:\n%s", console.String())
+	}
+}
+
+// hangingWeka is a weka that notes its PID and hangs, except for "status".
+func hangingWeka(pids string) string {
+	return "[ \"$*\" = status ] && exit 0\nexec " + sleeper(pids) + "\n"
+}
+
+// checkStopped waits for a stopped run and checks its exit code and that no
+// process noted in pids and no file matching left is still there.
+func checkStopped(t *testing.T, cmd *exec.Cmd, out *bytes.Buffer, pids string, left ...string) {
+	t.Helper()
+	if err := cmd.Wait(); cmd.ProcessState.ExitCode() != 1 {
+		t.Errorf("want exit 1, got %v\n%s", err, out)
+	}
+	if running := runningPIDs(t, pids); len(running) > 0 {
+		t.Errorf("still running: %v", running)
+	}
+	for _, pattern := range left {
+		if files, _ := filepath.Glob(pattern); len(files) > 0 {
+			t.Errorf("left behind: %v", files)
+		}
+	}
+}
+
+func exists(path string) func() bool {
+	return func() bool { _, err := os.Stat(path); return err == nil }
+}
+
+// A run whose output nobody reads any more stops and cleans up.
+func TestOutputPipeClosed(t *testing.T) {
+	for _, stream := range []string{"stdout", "stderr"} {
+		dir := t.TempDir()
+		pids, bundle := filepath.Join(dir, "pids"), filepath.Join(dir, "b.tar.gz")
+		stubPath(t, map[string]string{"weka": hangingWeka(pids)})
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command(os.Args[0], "--local", "--node-only", "--cmd-timeout", "2s", "--output")
+		cmd.Env = append(os.Environ(), "WLC_TEST_MAIN=1")
+		var out bytes.Buffer
+		if stream == "stdout" {
+			cmd.Args = append(cmd.Args, "-")
+			cmd.Stdout, cmd.Stderr = w, &out
+		} else {
+			cmd.Args = append(cmd.Args, bundle)
+			cmd.Stderr = w
+		}
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		w.Close()
+		r.Close()
+		checkStopped(t, cmd, &out, pids, bundle)
+		if stream == "stdout" && !strings.Contains(out.String(), "Stopping the run: nobody reads its output any more\n") {
+			t.Errorf("no reason given:\n%s", out.String())
+		}
+	}
+}
+
+// An xz that dies is not a stop of the run: its own error is reported.
+func TestXzDiesDuringRun(t *testing.T) {
+	stubPath(t, map[string]string{"xz": "echo 'xz: cannot go on' >&2; exit 1\n"})
+	cmd, out := startRun(t, "--local", "--node-only", "--compression", "xz", "--output", filepath.Join(t.TempDir(), "b.tar.xz"))
+	if err := cmd.Wait(); cmd.ProcessState.ExitCode() != 1 {
+		t.Errorf("want exit 1, got %v", err)
+	}
+	if s := out.String(); !strings.Contains(s, "Bundle INCOMPLETE: xz: exit status 1: xz: cannot go on") || strings.Contains(s, "Stopping the run") {
+		t.Errorf("wrong output:\n%s", s)
+	}
+}
+
+// A node run ends with its extractor and temp dir when the collecting host
+// closes its stdin.
+func TestStopOnStdinEOF(t *testing.T) {
+	dir := t.TempDir()
+	pids, extractor := filepath.Join(dir, "pids"), filepath.Join(dir, "extractor")
+	_ = os.WriteFile(extractor, []byte("#!/bin/sh\necho x > part.tar.gz\n"+sleeper(pids)+"\n"), 0755)
+	stubPath(t, nil)
+	t.Setenv("TMPDIR", dir)
+	_, remote := collectRemoteCommand("h", "wlc", ProfileDefault, time.Time{}, time.Time{}, nil, time.Minute)
+	if !strings.Contains(remote, "'--stop-on-stdin-eof'") {
+		t.Errorf("flag missing in %q", remote)
+	}
+	_, remote = uploadRemoteCommand("h", "wlc", ProfileDefault, time.Time{}, time.Time{}, nil, 7, "gzip", time.Minute)
+	if strings.Contains(remote, "stdin") {
+		t.Errorf("an upload run goes on without the collecting host: %q", remote)
+	}
+
+	cmd := exec.Command(os.Args[0], "--local", "--node-only", "--output", "-", "--stop-on-stdin-eof",
+		"--start-time", "-5m", "--collect-traces", "--trace-extractor-path", extractor)
+	cmd.Env = append(os.Environ(), "WLC_TEST_MAIN=1")
+	var out bytes.Buffer
+	cmd.Stderr = &out
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the extractor", exists(pids))
+	stdin.Close()
+	checkStopped(t, cmd, &out, pids, filepath.Join(dir, "wlc-*"))
+	if !strings.Contains(out.String(), "the host that collects from this node is gone") {
+		t.Errorf("no reason given:\n%s", out.String())
+	}
+}
+
+// fakeSSH returns stubs for ssh and scp. The collector on a host hangs, and
+// so does scp to the host named in slow. A cleanup takes a moment; it is noted
+// in log, and fails on host h3.
+func fakeSSH(pids, log, slow string) map[string]string {
+	return map[string]string{
+		"ssh": `case "$*" in
+*pkill*) /bin/sleep 0.5; for h in h1 h2 h3; do case "$*" in *" $h "*) echo "clean $h" >> ` + log + `; [ $h = h3 ] && echo busy && exit 1; esac; done; exit 0;;
+*--local*) echo "run $*" >> ` + log + `; exec ` + sleeper(pids) + `;;
+*df*) echo "9999 /opt";;
+esac
+`,
+		"scp": `echo "scp $*" >> ` + log + `
+case "$*" in *"` + slow + `:"*) exec ` + sleeper(pids) + `;; esac
+`}
+}
+
+// An interrupted cluster run cleans every host it has copied something to,
+// also when the terminal sends a second Ctrl-C, and names those it could not
+// clean.
+func TestInterruptedClusterRun(t *testing.T) {
+	for _, slow := range []string{"none", "h2"} {
+		dir := t.TempDir()
+		pids, log := filepath.Join(dir, "pids"), filepath.Join(dir, "log")
+		stubs := fakeSSH(pids, log, slow)
+		stubs["weka"] = "exit 1\n"
+		stubPath(t, stubs)
+		t.Setenv("TMPDIR", dir)
+		cmd := exec.Command(os.Args[0], "--force", "--host", "h1", "--host", "h2", "--host", "h3", "--output", filepath.Join(dir, "b.tar.gz"))
+		cmd.Env = append(os.Environ(), "WLC_TEST_MAIN=1")
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		var out bytes.Buffer
+		cmd.Stderr = &out
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		want := 3
+		if slow == "h2" {
+			want = 1
+		}
+		waitFor(t, "the hosts", func() bool {
+			b, _ := os.ReadFile(pids)
+			l, _ := os.ReadFile(log)
+			return strings.Count(string(b), "\n") == want && strings.Count(string(l), "scp ") == 3
+		})
+		for i := 0; i < 2; i++ { // as the terminal does: to the whole group
+			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGINT)
+			time.Sleep(100 * time.Millisecond)
+		}
+		checkStopped(t, cmd, &out, pids, filepath.Join(dir, "wlc-*"), filepath.Join(dir, "b.tar.gz"))
+		b, _ := os.ReadFile(log)
+		for _, h := range []string{"h1", "h2", "h3"} {
+			if !strings.Contains(string(b), "clean "+h) {
+				t.Errorf("slow=%s: %s not cleaned:\n%s", slow, h, b)
+			}
+			if failed := strings.Contains(out.String(), "["+h+"] could not be cleaned up"); failed != (h == "h3") {
+				t.Errorf("slow=%s: cleanup failure of %s printed=%v:\n%s", slow, h, failed, out.String())
+			}
+		}
+		if s := out.String(); strings.Contains(s, "failed [") || strings.Contains(s, "collected") || strings.Contains(s, "Writing archive") {
+			t.Errorf("slow=%s: the run went on:\n%s", slow, s)
+		}
+	}
+}
+
+// The cleanup command stops the deployed collector, removes the copies and
+// says so if it could not stop it.
+func TestRemoteKillCommandRuns(t *testing.T) {
+	saved := sshUserOverride
+	defer func() { sshUserOverride = saved }()
+	sshUserOverride = "root"
+	pids := filepath.Join(t.TempDir(), "pids")
+	bin := filepath.Join(t.TempDir(), filepath.Base(remoteBinPath()))
+	staged := remoteDeployPrefix() + "-test"
+	_ = os.WriteFile(bin, []byte("#!/bin/sh\necho $$ > "+pids+"\nwhile :; do /bin/sleep 0.1; done\n"), 0755)
+	_ = os.WriteFile(staged, nil, 0600)
+	collector := exec.Command(bin, "--local")
+	if err := collector.Start(); err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = collector.Wait() }()
+	waitFor(t, "the collector", exists(pids))
+	if out, err := exec.Command("sh", "-c", remoteKillCommand(bin)).CombinedOutput(); err != nil {
+		t.Errorf("%v: %s", err, out)
+	}
+	if left := runningPIDs(t, pids); len(left) > 0 {
+		t.Errorf("still running: %v", left)
+	}
+	for _, f := range []string{bin, staged} {
+		if exists(f)() {
+			t.Errorf("%s not removed", f)
+		}
+	}
+	stubPath(t, map[string]string{"pkill": "", "pgrep": "", "sleep": "", "rm": ""})
+	out, err := exec.Command("sh", "-c", remoteKillCommand(bin)).CombinedOutput()
+	if err == nil || !strings.Contains(string(out), "still running") {
+		t.Errorf("a collector that does not stop is not reported: %v %q", err, out)
+	}
+}
+
+// A node that is interrupted during its upload removes the bundle, a finished
+// local run keeps it.
+func TestInterruptedUpload(t *testing.T) {
+	for _, node := range []bool{true, false} {
+		dir := t.TempDir()
+		pids, bundle := filepath.Join(dir, "pids"), filepath.Join(dir, "b.tar.gz")
+		// The upload asks for the cloud status. A local run also collects it.
+		collected := filepath.Join(dir, "collected")
+		if node {
+			_ = os.WriteFile(collected, nil, 0600)
+		}
+		stubPath(t, map[string]string{"weka": "[ \"$1\" = cloud ] || exit 0\n[ -e " + collected + " ] && exec " + sleeper(pids) + "\necho > " + collected + "\n"})
+		args := []string{"--local", "--upload", "--force", "--output", bundle}
+		if node {
+			args = append(args, "--node-only")
+		}
+		cmd, out := startRun(t, args...)
+		waitFor(t, "the upload", exists(pids))
+		_ = cmd.Process.Signal(syscall.SIGTERM)
+		checkStopped(t, cmd, out, pids)
+		if kept := exists(bundle)(); kept == node {
+			t.Errorf("node=%v: bundle kept=%v", node, kept)
+		}
+	}
+}
+
+// A host archive whose path was printed stays, the others go with the run.
+func TestKeptHostArchiveSurvivesExit(t *testing.T) {
+	dir := t.TempDir()
+	var results []HostResult
+	for _, h := range []string{"h1", "h2"} {
+		p := filepath.Join(dir, h)
+		_ = os.WriteFile(p, []byte("x"), 0600)
+		results = append(results, HostResult{Host: h, TempFile: p, keep: removeOnInterrupt(p)})
+	}
+	captureOutput(t, func() { reportKeptArchives(results[1:]) })
+	runExitCleanups()
+	if exists(results[0].TempFile)() || !exists(results[1].TempFile)() {
+		t.Error("want only the archive of h2 kept")
+	}
+}
+
+// Exit 137 is the time limit or a lack of memory, depending on the time.
+func TestRemoteRunError(t *testing.T) {
+	for _, c := range []struct {
+		script string
+		took   time.Duration
+		want   string
+	}{
+		{"exit 124", 10 * time.Minute, "timed out after 10m0s"},
+		{"exit 137", 11 * time.Minute, "timed out after 10m0s"},
+		{"exit 137", 9 * time.Minute, "probably out of memory"},
+		{"kill -9 $$", 13 * time.Minute, "timed out after 10m0s"},
+		{"kill -9 $$", time.Minute, "SSH error: signal: killed"},
+		{"exit 1", time.Minute, "remote run failed (exit 1): last line"},
+	} {
+		runErr := exec.Command("sh", "-c", c.script).Run()
+		if err := remoteRunError(runErr, "last line", c.took, 10*time.Minute); !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s after %s: got %q, want %q", c.script, c.took, err, c.want)
+		}
+	}
+}
+
+// Staging an archive for the upload never harms the archive or another file,
+// and leaves nothing if the copy fails.
+func TestStageArchive(t *testing.T) {
+	read := func(p string) string { b, _ := os.ReadFile(p); return string(b) }
+	src, dir := t.TempDir(), t.TempDir()
+	archive, name := filepath.Join(src, "b.tar.gz"), "b.tar.gz"
+	_ = os.WriteFile(archive, []byte("bundle"), 0600)
+	staged := filepath.Join(dir, name)
+
+	path, unstage := stageArchive(archive, dir, 7)
+	if path != staged || read(path) != "bundle" {
+		t.Errorf("got %s", path)
+	}
+	unstage()
+	if exists(staged)() || read(archive) != "bundle" {
+		t.Error("only the staged file must go")
+	}
+
+	_ = os.WriteFile(staged, []byte("other"), 0600)
+	path, unstage = stageArchive(archive, dir, 7)
+	if path == staged || read(path) != "bundle" {
+		t.Errorf("got %s", path)
+	}
+	unstage()
+	if exists(path)() || read(staged) != "other" {
+		t.Error("the other file was changed or the staged one stays")
+	}
+
+	// The archive is in the staging folder itself.
+	path, unstage = stageArchive(staged, dir, 7)
+	unstage()
+	if path != staged || read(staged) != "other" {
+		t.Errorf("the archive was changed: %q", read(staged))
+	}
+
+	// A folder can neither be linked nor copied.
+	captureOutput(t, func() { path, unstage = stageArchive(src, dir, 7) })
+	unstage()
+	if files, _ := os.ReadDir(dir); path != src || len(files) != 1 {
+		t.Errorf("path %s, files %v", path, files)
+	}
+}
+
+func TestInterruptedStaging(t *testing.T) {
+	if dir := os.Getenv("WLC_TEST_STAGING"); dir != "" {
+		startSignalHandler()
+		stageArchive("/dev/zero", dir, 7) // never ends
+	}
+	dir := t.TempDir()
+	cmd := exec.Command(os.Args[0], "-test.run=^TestInterruptedStaging$")
+	cmd.Env = append(os.Environ(), "WLC_TEST_STAGING="+dir)
+	var out bytes.Buffer
+	cmd.Stderr = &out
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the copy", exists(filepath.Join(dir, "zero")))
+	_ = cmd.Process.Signal(syscall.SIGTERM)
+	checkStopped(t, cmd, &out, "", filepath.Join(dir, "*"))
 }

@@ -3044,8 +3044,10 @@ func checkRemoteDiskSpace(sshTarget, path string) (diskInfo, error) {
 		`p=%s; while [ ! -e "$p" ] && [ "$p" != "/" ]; do p=$(dirname "$p"); done; avail=$(df -m "$p" | awk 'END{print $(NF-2)}'); echo "$avail $p"`,
 		path,
 	)
-	args := append(sshArgs(), sshTarget, cmd)
-	out, err := exec.Command("ssh", args...).Output()
+	ssh := groupCommand(runCtx, "ssh", append(sshArgs(), sshTarget, cmd)...)
+	var out []byte
+	var err error
+	step(func() { out, err = ssh.Output() })
 	if err != nil {
 		return diskInfo{}, err
 	}
@@ -3395,11 +3397,13 @@ func runCommand(spec CommandSpec, timeout time.Duration) (CommandResult, []byte)
 		Optional: spec.NodeOptional,
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := context.WithTimeout(runCtx, timeout)
 	defer cancel()
 
-	cmd := exec.CommandContext(ctx, "sh", "-c", spec.Cmd)
-	out, err := cmd.Output()
+	cmd := groupCommand(ctx, "sh", "-c", spec.Cmd)
+	var out []byte
+	var err error
+	step(func() { out, err = cmd.Output() })
 	result.Duration = time.Since(start)
 
 	if err != nil {
@@ -3415,6 +3419,13 @@ func runCommand(spec CommandSpec, timeout time.Duration) (CommandResult, []byte)
 			}
 		} else {
 			result.Error = err.Error()
+		}
+		if ctx.Err() == context.DeadlineExceeded {
+			why := "timed out after " + timeout.String()
+			if exitErr, ok := err.(*exec.ExitError); ok && len(exitErr.Stderr) > 0 {
+				why += ": " + result.Error
+			}
+			result.Error = why
 		}
 		// Here, because the text goes to the console, the debug log, the
 		// manifest and the header of the output file.
@@ -4231,7 +4242,10 @@ func CollectLocal(tw *tar.Writer, archiveRoot, profile string, from, to time.Tim
 		var containers []struct {
 			Name string `json:"name"`
 		}
-		if localPSJSON, err := exec.Command("weka", "local", "ps", "-v", "-J").Output(); err == nil {
+		res, localPSJSON := runCommand(CommandSpec{Name: "container list", Cmd: "weka local ps -v -J"}, cmdTimeout)
+		if res.Error != "" {
+			warnf("[%s] could not list the local containers, their resources are not collected: %s", hostname, truncateCmdError(res.Error))
+		} else {
 			_ = json.Unmarshal(localPSJSON, &containers)
 		}
 		for _, c := range containers {
@@ -4488,6 +4502,53 @@ type HostResult struct {
 	TempFile string // path to temp .tar.gz on disk; caller must os.Remove when done
 	Err      error
 	Stderr   string // remote stderr when the run failed (written to COLLECTION_FAILED.txt)
+	keep     func() // TempFile stays when the run ends early (see removeOnInterrupt)
+}
+
+// runOnNode runs command, a node's collection with the time limit limit, over
+// ssh. It returns the node's stderr and why the run failed. ssh itself gets 3
+// minutes more, for a node that does not even react to its limit. With stdout
+// set, the node's bundle goes there, and the node notices when we are gone
+// (see watchStdin). Unless ssh itself failed, the host is no longer active.
+func runOnNode(host, command string, limit time.Duration, stdout *os.File) (stderr string, err error) {
+	ctx, cancel := context.WithTimeout(runCtx, limit+3*time.Minute)
+	defer cancel()
+	cmd := groupCommand(ctx, "ssh", append(sshArgs(), sshTarget(host), command)...)
+	var buf bytes.Buffer
+	cmd.Stderr = &buf
+	if stdout != nil {
+		cmd.Stdout = stdout
+		_, _ = cmd.StdinPipe() // open until ssh ends
+	}
+	start := time.Now()
+	step(func() { err = cmd.Run() })
+	if code := cmd.ProcessState.ExitCode(); code >= 0 && code != 255 {
+		activeRemoteHosts.Delete(host)
+	}
+	stderr = redactText(strings.TrimSpace(buf.String()))
+	if err != nil {
+		err = remoteRunError(err, stderr, time.Since(start), limit)
+	}
+	return stderr, err
+}
+
+// remoteRunError says why a node's run failed that took this long. timeout(1)
+// exits 124 at the limit, or 137 if it had to kill the collector after that.
+func remoteRunError(runErr error, stderr string, took, limit time.Duration) error {
+	exitErr, ok := runErr.(*exec.ExitError)
+	if !ok {
+		return fmt.Errorf("SSH error: %v", runErr)
+	}
+	code := exitErr.ExitCode() // -1: ssh was killed on this host
+	switch {
+	case code == 124, (code == 137 || code == -1) && took >= limit:
+		return fmt.Errorf("timed out after %s, try --start-time to reduce the collection size", limit)
+	case code == 137:
+		return fmt.Errorf("process killed on the remote host, probably out of memory, try --start-time to reduce the collection size: %s", remoteErrorSummary(stderr))
+	case code == -1:
+		return fmt.Errorf("SSH error: %v", runErr)
+	}
+	return remoteFailure(code, stderr)
 }
 
 // remoteFailure turns a failed remote run into a short error: ssh's own
@@ -4496,6 +4557,10 @@ type HostResult struct {
 func remoteFailure(exitCode int, stderr string) error {
 	stderr = strings.TrimSpace(stderr)
 	if exitCode == 255 {
+		// ssh prints no reason when it loses a session (LogLevel=ERROR).
+		if stderr == "" || strings.Contains(stderr, "weka-log-collector "+version) {
+			return fmt.Errorf("ssh connection lost, last output: %s", lastNonEmptyLine(stderr))
+		}
 		return fmt.Errorf("SSH failed (exit 255): %s", lastNonEmptyLine(stderr))
 	}
 	return fmt.Errorf("remote run failed (exit %d): %s", exitCode, remoteErrorSummary(stderr))
@@ -4531,9 +4596,10 @@ func remoteErrorSummary(stderr string) string {
 	return lastNonEmptyLine(stderr)
 }
 
-// activeRemoteHosts tracks hosts currently being collected/uploaded via SSH.
+// activeRemoteHosts holds the hosts that have our binaries or a running
+// collector, from the deploy to the end of the host's run.
 // Key: host IP (string), Value: remote binary path (string).
-// Used by the signal handler to kill orphaned remote processes on interrupt.
+// cleanRemoteHosts works through it.
 var activeRemoteHosts sync.Map
 
 // sshUserOverride is set by the --ssh-user flag. Empty means "use the default".
@@ -4608,6 +4674,7 @@ func collectRemoteCommand(host, remoteBin, profile string, from, to time.Time, c
 		"--node-only",
 		"--profile", profile,
 		"--output", "-",
+		"--stop-on-stdin-eof",
 	}, remoteNodeArgs(host, from, to, containerNames)...))
 	return remoteRun(host, remoteBin, collectionCmd, base, false)
 }
@@ -4638,37 +4705,91 @@ func validateTraceTimeout(d time.Duration) error {
 const traceWindowTolerance = time.Minute
 
 // exitCleanups holds local cleanups (temp files) that must also run when the
-// process ends through os.Exit, which skips deferred calls: exitProcess and
-// the Ctrl-C handlers run them.
+// process ends through os.Exit, which skips deferred calls: exitProcess runs
+// them.
 var (
 	exitCleanupsMu sync.Mutex
 	exitCleanups   []func()
 )
 
-// addExitCleanup registers f to run on exitProcess and in the Ctrl-C handlers.
+// addExitCleanup registers f to run in exitProcess.
 func addExitCleanup(f func()) {
 	exitCleanupsMu.Lock()
 	exitCleanups = append(exitCleanups, f)
 	exitCleanupsMu.Unlock()
 }
 
-// runExitCleanups runs every registered cleanup (a snapshot, so a cleanup
-// registered concurrently cannot race the iteration).
+// runExitCleanups runs the registered cleanups, the last one first, like defer
+// (on a snapshot, so a cleanup registered concurrently cannot race it).
 func runExitCleanups() {
 	exitCleanupsMu.Lock()
 	fs := append([]func(){}, exitCleanups...)
 	exitCleanupsMu.Unlock()
-	for _, f := range fs {
-		f()
+	for i := len(fs) - 1; i >= 0; i-- {
+		fs[i]()
 	}
 }
 
-// exitProcess runs exitCleanups and exits. Used instead of os.Exit on paths
-// that can run after a cleanup was registered (the trace_extractor copy).
-// Invariant: bare os.Exit calls elsewhere in this file are only on paths that
-// execute before any cleanup is registered — early flag parsing, subcommand
-// dispatch, and argument validation — so they cannot skip a pending cleanup.
+// runCtx ends when the run is being stopped. The commands and ssh sessions of
+// a run belong to it.
+var runCtx, cancelRun = context.WithCancel(context.Background())
+
+// activeSteps counts the calls of step that are at work.
+var activeSteps atomic.Int32
+
+// step runs f: a command, or the creation of a file together with the
+// registration of its cleanup. Stopping the run waits for the steps that have
+// begun. From then on step does not return, so that nothing more is started,
+// reported or written.
+func step(f func()) {
+	activeSteps.Add(1)
+	if runCtx.Err() == nil {
+		f()
+	}
+	activeSteps.Add(-1)
+	stopIfInterrupted()
+}
+
+// stopIfInterrupted parks the caller for good when the run is being stopped.
+func stopIfInterrupted() {
+	if runCtx.Err() != nil {
+		select {}
+	}
+}
+
+// groupCommand returns a command that is killed when ctx ends, together with
+// everything it has started. A Ctrl-C in the terminal does not reach it,
+// because it has its own process group: exitProcess stops it.
+func groupCommand(ctx context.Context, name string, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		if err == syscall.ESRCH {
+			return os.ErrProcessDone // it has just ended by itself
+		}
+		return err
+	}
+	cmd.WaitDelay = 5 * time.Second
+	return cmd
+}
+
+// exiting is taken once, by whoever ends the process, and never given back.
+var exiting sync.Mutex
+
+// exitProcess ends the run: it stops the steps that are at work, runs the exit
+// cleanups and exits. Only the first caller gets through, so the main flow and
+// the signal handler cannot cut each other short. Used instead of os.Exit once
+// a cleanup can be registered. Bare os.Exit calls elsewhere in this file are
+// only on paths before that: early flag parsing, subcommand dispatch and
+// argument validation.
 func exitProcess(code int) {
+	exiting.Lock()
+	cancelRun()
+	// 3 s, because a process that hangs in the kernel cannot be killed.
+	for i := 0; i < 60 && activeSteps.Load() > 0; i++ {
+		time.Sleep(50 * time.Millisecond)
+	}
 	runExitCleanups()
 	os.Exit(code)
 }
@@ -4691,94 +4812,73 @@ func removeOnInterrupt(path string) (done func()) {
 	return func() { finished.Store(true) }
 }
 
-// uploadSignalSetup arranges Ctrl-C cleanup of an upload's staged files and
-// returns a function that undoes it. Under the cluster handler (cluster
-// --upload, where the orchestrator uploads its own bundle while remote nodes
-// still run) it only registers the cleanup, which that handler runs after
-// killing the remote collectors; a second handler would exit first and leave
-// them running. Otherwise it installs its own handler.
-func uploadSignalSetup(linkCleanup func()) func() {
-	if clusterSignalHandler.Load() {
-		addExitCleanup(linkCleanup)
-		return func() {}
-	}
-	stopEarlySignalHandler()
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, terminationSignals()...)
-	go func() {
-		if _, ok := <-sigCh; ok {
-			linkCleanup()
-			warnf("Upload interrupted — cleaned up staging files")
-			exitProcess(1)
+// createOutput creates the file of a bundle; see createPrivate and
+// removeOnInterrupt.
+func createOutput(path string) (f *os.File, done func(), err error) {
+	step(func() {
+		if f, err = createPrivate(path); err == nil {
+			done = removeOnInterrupt(path)
 		}
-	}()
-	return func() {
-		signal.Stop(sigCh)
-		close(sigCh)
-	}
+	})
+	return f, done, err
 }
 
-// clusterSignalHandler is set once the cluster-mode Ctrl-C handler is
-// installed. That handler must kill the remote collectors before the process
-// exits, so no other handler may be installed next to it; code that needs
-// cleanup on Ctrl-C registers it with addExitCleanup instead.
-var clusterSignalHandler atomic.Bool
-
-// earlySig is the Ctrl-C handler installed once a cleanup is registered and
-// before a more specific handler exists; stopEarlySignalHandler hands over.
-var (
-	earlySigMu sync.Mutex
-	earlySig   chan os.Signal
-)
-
-// terminationSignals are the signals every handler here acts on: interrupt,
+// terminationSignals are the signals that stop a run: interrupt,
 // SIGTERM (the orchestrator's pkill of a node run, timeout(1)) and SIGHUP (a
 // closed terminal or dropped ssh session). SIGHUP is left out when the run
 // was started with it ignored (nohup), so handling it does not undo nohup.
-// All handlers use this list, so handing over from one to the next never
-// leaves a signal at its default action, which skips every cleanup.
+// SIGPIPE stops a run only if its output is gone, see outputGone.
 func terminationSignals() []os.Signal {
-	sigs := []os.Signal{os.Interrupt, syscall.SIGTERM}
+	sigs := []os.Signal{os.Interrupt, syscall.SIGTERM, syscall.SIGPIPE}
 	if !signal.Ignored(syscall.SIGHUP) {
 		sigs = append(sigs, syscall.SIGHUP)
 	}
 	return sigs
 }
 
-// startEarlySignalHandler makes the terminationSignals run exitCleanups (and
-// release the run lock when this run holds it) until stopEarlySignalHandler
-// is called.
-func startEarlySignalHandler(holdsRunLock bool) {
-	earlySigMu.Lock()
-	defer earlySigMu.Unlock()
-	if earlySig != nil {
-		return
-	}
-	ch := make(chan os.Signal, 1)
+// startSignalHandler makes the terminationSignals stop the run through
+// exitProcess. It is the only handler, from the start of a run to its end.
+func startSignalHandler() {
+	ch := make(chan os.Signal, 8)
 	signal.Notify(ch, terminationSignals()...)
-	earlySig = ch
 	go func() {
-		if _, ok := <-ch; !ok {
-			return
+		for sig := range ch {
+			if sig != syscall.SIGPIPE {
+				stopRun(sig.String())
+			} else if outputGone() {
+				stopRun("nobody reads its output any more")
+			}
 		}
-		runExitCleanups()
-		if holdsRunLock {
-			releaseRunLock()
-		}
-		os.Exit(1)
 	}()
 }
 
-// stopEarlySignalHandler stops the early handler before another handler is
-// installed, so two handlers never race to exit.
-func stopEarlySignalHandler() {
-	earlySigMu.Lock()
-	defer earlySigMu.Unlock()
-	if earlySig != nil {
-		signal.Stop(earlySig)
-		close(earlySig)
-		earlySig = nil
+// gzipToStdout is set when this process itself writes the bundle to stdout.
+var gzipToStdout atomic.Bool
+
+// outputGone reports, after a SIGPIPE, whether stdout or stderr has lost its
+// reader. The only other pipe is the input of xz: when xz dies, the run goes
+// on and finishBundle returns the error of xz.
+func outputGone() bool {
+	if gzipToStdout.Load() {
+		return true
 	}
+	_, err := fmt.Fprintln(os.Stderr, "[WARN]  xz has ended early, the bundle will be incomplete")
+	return err != nil
+}
+
+// watchStdin stops the run when stdin is closed. The host that collects from
+// this node holds it open, so this also works when it gets no chance to clean
+// up here, for example when it is killed or its ssh session breaks.
+func watchStdin() {
+	_, _ = io.Copy(io.Discard, os.Stdin)
+	stopRun("the host that collects from this node is gone")
+}
+
+// stopRun stops the run before its end and says why.
+func stopRun(why string) {
+	cancelRun()
+	errorf("Stopping the run: %s", why)
+	exitProcess(1)
 }
 
 // traceWindowEnd is the end of the trace window when no --end-time was given:
@@ -4835,6 +4935,10 @@ func sshArgs() []string {
 		"-o", "ConnectTimeout=30",
 		"-o", "BatchMode=yes",
 		"-o", "LogLevel=ERROR",
+		// ssh ends 2 minutes after the host has vanished, instead of waiting
+		// for hours.
+		"-o", "ServerAliveInterval=15",
+		"-o", "ServerAliveCountMax=8",
 		"-o", "User=" + sshUser(),
 	}
 }
@@ -4852,7 +4956,7 @@ func probeSSHAccess(host string) error {
 		"-o", "User=" + sshUser(),
 		sshTarget(host), "true",
 	}
-	out, err := exec.Command("ssh", args...).CombinedOutput()
+	out, err := sshOutput("ssh", args...)
 	if err != nil {
 		msg := strings.TrimSpace(string(out))
 		if msg != "" {
@@ -4861,6 +4965,13 @@ func probeSSHAccess(host string) error {
 		return err
 	}
 	return nil
+}
+
+// sshOutput runs ssh or scp until it ends or the run is stopped.
+func sshOutput(name string, args ...string) (out []byte, err error) {
+	cmd := groupCommand(runCtx, name, args...)
+	step(func() { out, err = cmd.CombinedOutput() })
+	return out, err
 }
 
 // remoteBinPath returns the path used for the self-deployed binary on remote hosts.
@@ -5190,7 +5301,14 @@ func runTraceExtractor(tw *tar.Writer, archiveRoot, pathHostname string, from, t
 		res.Reason = low
 		return res
 	}
-	tmpDir, err := os.MkdirTemp("", "wlc-traces-*")
+	// Several hundred MB per node, so an interrupted run must remove it.
+	var tmpDir string
+	var err error
+	step(func() {
+		if tmpDir, err = os.MkdirTemp("", "wlc-traces-*"); err == nil {
+			addExitCleanup(func() { os.RemoveAll(tmpDir) })
+		}
+	})
 	if err != nil {
 		warnf("[traces] could not create temp dir: %v", err)
 		res.Status = "failed"
@@ -5200,35 +5318,15 @@ func runTraceExtractor(tw *tar.Writer, archiveRoot, pathHostname string, from, t
 	defer os.RemoveAll(tmpDir)
 
 	logf("[traces] running trace_extractor %s", displayArgs(args))
-	ctx, cancel := context.WithTimeout(context.Background(), traceTimeout)
+	ctx, cancel := context.WithTimeout(runCtx, traceTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, resolvedTraceExtractorPath, args...)
+	cmd := groupCommand(ctx, resolvedTraceExtractorPath, args...)
 	cmd.Dir = tmpDir
-	cmd.WaitDelay = 10 * time.Second
-	// If the run is interrupted or terminated (Ctrl-C, the orchestrator's
-	// pkill, timeout(1)), stop the extractor and remove its partial output:
-	// several hundred MB per node otherwise stay in $TMPDIR. A plain kill
-	// would orphan the extractor, still writing into the removed directory.
-	var procMu sync.Mutex
-	var proc *os.Process
-	addExitCleanup(func() {
-		procMu.Lock()
-		if proc != nil {
-			_ = proc.Kill()
-		}
-		procMu.Unlock()
-		os.RemoveAll(tmpDir)
-	})
 	var outBuf bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &outBuf, &outBuf
 	start := time.Now()
-	runErr := cmd.Start()
-	if runErr == nil {
-		procMu.Lock()
-		proc = cmd.Process
-		procMu.Unlock()
-		runErr = cmd.Wait()
-	}
+	var runErr error
+	step(func() { runErr = cmd.Run() })
 	out := outBuf.Bytes()
 	res.Duration = time.Since(start).Round(time.Second).String()
 	shardFilesSeen, shardFilesUnparsed := parseExtractorOutput(string(out), res)
@@ -5342,25 +5440,29 @@ func runTraceExtractor(tw *tar.Writer, archiveRoot, pathHostname string, from, t
 // users SCP directly. The suffix is appended to the /tmp staging name to keep
 // concurrent deploys of different files from colliding.
 func scpFileToRemote(target, localPath, remotePath string) error {
-	if !remoteNeedsSudo() {
-		scpArgs := append(sshArgs(), localPath, scpRemote(target, remotePath))
-		if out, err := exec.Command("scp", scpArgs...).CombinedOutput(); err != nil {
-			return fmt.Errorf("scp: %v: %s", err, strings.TrimSpace(string(out)))
-		}
-		return nil
+	dest := remotePath
+	if remoteNeedsSudo() {
+		dest = fmt.Sprintf("%s-%s", remoteDeployPrefix(), filepath.Base(remotePath))
 	}
-	// Non-root: SCP to /tmp, then sudo-move and chmod.
-	tmpRemote := fmt.Sprintf("/tmp/wlc-deploy-%d-%s", os.Getpid(), filepath.Base(remotePath))
-	scpArgs := append(sshArgs(), localPath, scpRemote(target, tmpRemote))
-	if out, err := exec.Command("scp", scpArgs...).CombinedOutput(); err != nil {
+	if out, err := sshOutput("scp", append(sshArgs(), localPath, scpRemote(target, dest))...); err != nil {
+		_, _ = sshOutput("ssh", append(sshArgs(), target, "rm -f "+dest)...)
 		return fmt.Errorf("scp: %v: %s", err, strings.TrimSpace(string(out)))
 	}
-	installCmd := fmt.Sprintf("sudo mv %s %s && sudo chmod +x %s", tmpRemote, remotePath, remotePath)
-	if out, err := exec.Command("ssh", append(sshArgs(), target, installCmd)...).CombinedOutput(); err != nil {
-		exec.Command("ssh", append(sshArgs(), target, "rm -f "+tmpRemote)...).Run() //nolint
+	if dest == remotePath {
+		return nil
+	}
+	installCmd := fmt.Sprintf("sudo mv %s %s && sudo chmod +x %s", dest, remotePath, remotePath)
+	if out, err := sshOutput("ssh", append(sshArgs(), target, installCmd)...); err != nil {
+		_, _ = sshOutput("ssh", append(sshArgs(), target, "rm -f "+dest)...)
 		return fmt.Errorf("install %s: %v: %s", remotePath, err, strings.TrimSpace(string(out)))
 	}
 	return nil
+}
+
+// remoteDeployPrefix is the start of the names under which a non-root ssh user
+// copies files to a node.
+func remoteDeployPrefix() string {
+	return fmt.Sprintf("/tmp/wlc-deploy-%d", os.Getpid())
 }
 
 // deployToHost copies the running binary to a remote host via SCP.
@@ -5372,11 +5474,13 @@ func deployToHost(host, selfPath string) error {
 	remoteBin := remoteBinPath()
 
 	mkdirArgs := append(sshArgs(), target, maybeRemoteSudo("mkdir -p "+wlcBaseDir))
-	if out, err := exec.Command("ssh", mkdirArgs...).CombinedOutput(); err != nil {
+	if out, err := sshOutput("ssh", mkdirArgs...); err != nil {
 		return fmt.Errorf("mkdir %s: %v: %s", wlcBaseDir, err, strings.TrimSpace(string(out)))
 	}
 
+	activeRemoteHosts.Store(host, remoteBin)
 	if err := scpFileToRemote(target, selfPath, remoteBin); err != nil {
+		activeRemoteHosts.Delete(host)
 		return err
 	}
 
@@ -5511,20 +5615,58 @@ func deployFailureResults(hosts []string, failed map[string]string) []HostResult
 	return out
 }
 
-// remoteKillCommand builds the Ctrl-C cleanup run on each active host: kill
-// the deployed wlc (and trace_extractor) and remove them. Every name is
-// written in pkillSelfSafePattern form (the rm paths as shell globs), so the
-// pkill cannot match the cleanup shell's own command line and the rm runs.
+// remoteKillCommand builds the cleanup that is run on each active host: stop
+// the deployed wlc (and trace_extractor), wait until they are gone and remove
+// what the deploy has copied. It fails if one is still running after 20 s.
+// Every name is written in pkillSelfSafePattern form (the rm paths as shell
+// globs), so the pkill cannot match the cleanup shell's own command line.
 func remoteKillCommand(remoteBin string) string {
 	// "( |$)" anchors the end of the name so ...-123 does not match ...-1234.
-	files := pkillSelfSafePattern(remoteBin)
-	kill := maybeRemoteSudo("pkill -f '"+pkillSelfSafePattern(filepath.Base(remoteBin))+"( |$)'") + " 2>/dev/null"
+	procs := pkillSelfSafePattern(filepath.Base(remoteBin)) + "( |$)"
+	// The copies in /tmp first: an unfinished install can still move one.
+	files := remoteDeployPrefix() + "-* " + pkillSelfSafePattern(remoteBin)
 	if collectTraces && resolvedTraceExtractorPath != "" {
 		te := pkillSelfSafePattern(remoteTraceExtractorPath())
+		procs += "|" + te + "( |$)"
 		files += " " + te
-		kill += "; " + maybeRemoteSudo("pkill -f '"+te+"( |$)'") + " 2>/dev/null"
 	}
-	return kill + "; " + maybeRemoteSudoShell("rm -f "+files) + "; true"
+	args := []string{"sh", "-c", fmt.Sprintf(`p='%s'; pkill -f "$p"; n=40; `+
+		`while [ $n -gt 0 ] && pgrep -f "$p" >/dev/null; do sleep 0.5; n=$((n-1)); done; `+
+		`rm -f %s; if pgrep -f "$p" >/dev/null; then echo "still running"; exit 1; fi`, procs, files)}
+	if remoteNeedsSudo() {
+		args = append([]string{"sudo"}, args...)
+	}
+	return shellJoin(args)
+}
+
+// remoteCleanupLimit bounds cleanRemoteHosts.
+const remoteCleanupLimit = time.Minute
+
+// cleanRemoteHosts runs remoteKillCommand on every active host and names those
+// where it failed. It does not depend on runCtx, and a second Ctrl-C does not
+// reach its ssh sessions (see groupCommand).
+func cleanRemoteHosts() {
+	ctx, cancel := context.WithTimeout(context.Background(), remoteCleanupLimit)
+	defer cancel()
+	killCmd := remoteKillCommand(remoteBinPath())
+	var wg sync.WaitGroup
+	activeRemoteHosts.Range(func(k, _ interface{}) bool {
+		host := k.(string)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			out, err := groupCommand(ctx, "ssh", append(sshArgs(), sshTarget(host), killCmd)...).CombinedOutput()
+			activeRemoteHosts.Delete(host)
+			if ctx.Err() != nil {
+				err = fmt.Errorf("no answer within %s", remoteCleanupLimit)
+			}
+			if err != nil {
+				errorf("[%s] could not be cleaned up, a collector may still run there: %v: %s", host, err, lastNonEmptyLine(string(out)))
+			}
+		}()
+		return true
+	})
+	wg.Wait()
 }
 
 // tracesEnabledForHost reports whether the remote run on host should collect
@@ -5591,11 +5733,11 @@ func remoteShellCommand(host, remoteBin, collectionCmd string, timeout time.Dura
 		}
 	}
 	return fmt.Sprintf(
-		"%s; trap '%s' EXIT; timeout %d %s",
+		"%s; trap '%s' EXIT; %s",
 		chmodSetup,
 		maybeRemoteSudo(cleanup),
-		int(timeout.Seconds()),
-		maybeRemoteSudo(collectionCmd),
+		// sudo in front: timeout(1) of a normal user cannot stop a root process.
+		maybeRemoteSudo(fmt.Sprintf("timeout -k 60 %d %s", int(timeout.Seconds()), collectionCmd)),
 	)
 }
 
@@ -5608,12 +5750,7 @@ func collectFromHost(host, displayName, selfPath, profile string, from, to time.
 		displayName = host
 	}
 
-	sshTarget := sshTarget(host)
 	remoteBin := remoteBinPath()
-
-	// Register this host as active so the signal handler can kill it on interrupt.
-	activeRemoteHosts.Store(host, remoteBin)
-	defer activeRemoteHosts.Delete(host)
 
 	// ── build the remote command ───────────────────────────────────────────
 	// trap cleans up the binary even if collection fails or connection drops.
@@ -5625,37 +5762,26 @@ func collectFromHost(host, displayName, selfPath, profile string, from, to time.
 	// ── run collection via SSH, streaming output to a temp file ──────────
 	// Streaming to disk (not RAM) prevents accumulating 200-400 MB per host
 	// in memory simultaneously when collecting a large cluster in parallel.
-	tmpFile, err := os.CreateTemp("", "wlc-host-*.tar.gz")
+	var tmpFile *os.File
+	var err error
+	step(func() {
+		if tmpFile, err = os.CreateTemp("", "wlc-host-*.tar.gz"); err == nil {
+			result.keep = removeOnInterrupt(tmpFile.Name())
+		}
+	})
 	if err != nil {
 		result.Err = fmt.Errorf("create temp file: %w", err)
 		return result
 	}
 	tmpPath := tmpFile.Name()
 
-	var stderrBuf bytes.Buffer
-	sshCmd := exec.Command("ssh", append(sshArgs(), sshTarget, remoteShellCmd)...)
-	sshCmd.Stdout = tmpFile
-	sshCmd.Stderr = &stderrBuf
-	runErr := sshCmd.Run()
+	stderr, runErr := runOnNode(host, remoteShellCmd, sshTimeout, tmpFile)
 	tmpFile.Close()
 
 	if runErr != nil {
 		low := lowTempSpace() // before the partial archive is gone
 		os.Remove(tmpPath)
-		if exitErr, ok := runErr.(*exec.ExitError); ok {
-			exitCode := exitErr.ExitCode()
-			errMsg := redactText(strings.TrimSpace(stderrBuf.String()))
-			if exitCode == 124 {
-				result.Err = fmt.Errorf("timed out after %s — collection took too long", sshTimeout)
-			} else if exitCode == 137 {
-				result.Err = fmt.Errorf("process killed (OOM) on remote host — try --start-time to reduce collection size: %s", remoteErrorSummary(errMsg))
-			} else {
-				result.Err = remoteFailure(exitCode, errMsg)
-			}
-			result.Stderr = errMsg
-		} else {
-			result.Err = fmt.Errorf("SSH error: %v", runErr)
-		}
+		result.Err, result.Stderr = runErr, stderr
 		if low != "" {
 			result.Err = fmt.Errorf("%s on this host: %w", low, result.Err)
 		}
@@ -5684,6 +5810,9 @@ func nodeDisplay(n clusterNode) string {
 	return n.IP
 }
 
+// wekaQueryTimeout bounds the weka commands whose output only steers the run.
+const wekaQueryTimeout = 2 * time.Minute
+
 // discoverClusterNodes discovers Weka cluster hosts by issuing four separate
 // clean 2-field queries (id,ips  id,hostname  id,status  id,mode), joining
 // the results by container ID, aggregating containers per hostname, and
@@ -5699,10 +5828,9 @@ func nodeDisplay(n clusterNode) string {
 func discoverClusterNodes(includeClients bool) ([]clusterNode, error) {
 	// Helper: run a 2-field query and return map[containerID]value.
 	query2 := func(col string) (map[int]string, error) {
-		out, err := exec.Command("weka", "cluster", "container",
-			"--no-header", "--output", "id,"+col).Output()
-		if err != nil {
-			return nil, err
+		res, out := runCommand(CommandSpec{Name: "container " + col, Cmd: "weka cluster container --no-header --output id," + col}, wekaQueryTimeout)
+		if res.Error != "" {
+			return nil, errors.New(truncateCmdError(res.Error))
 		}
 		m := map[int]string{}
 		for _, line := range strings.Split(string(out), "\n") {
@@ -5845,9 +5973,8 @@ func filterNodesByContainerID(nodes []clusterNode, ids []int) []clusterNode {
 // Uses a separate --output id,container query — clean 2-field output, no parsing ambiguity.
 // Returns an empty map on failure; callers treat missing entries as "collect all".
 func resolveContainerNames(ids []int) map[int]string {
-	out, err := exec.Command("weka", "cluster", "container",
-		"--no-header", "--output", "id,container").Output()
-	if err != nil {
+	res, out := runCommand(CommandSpec{Name: "container names", Cmd: "weka cluster container --no-header --output id,container"}, wekaQueryTimeout)
+	if res.Error != "" {
 		return nil
 	}
 	idSet := make(map[int]bool, len(ids))
@@ -6018,9 +6145,9 @@ func getClusterName() string {
 // daemon is active on at least one host. Returns the configured cloud URL so
 // the caller can distinguish Local Weka Home from Cloud Weka Home.
 func checkCloudEnabled() (cloudURL string, err error) {
-	out, runErr := exec.Command("weka", "cloud", "status").Output()
-	if runErr != nil {
-		return "", fmt.Errorf("could not check cloud status: %v", runErr)
+	res, out := runCommand(CommandSpec{Name: "cloud status", Cmd: "weka cloud status"}, wekaQueryTimeout)
+	if res.Error != "" {
+		return "", fmt.Errorf("could not check cloud status: %s", truncateCmdError(res.Error))
 	}
 	var hasURL, isRegistered bool
 	totalHosts, disabledHosts := 0, 0
@@ -6183,6 +6310,38 @@ func validateUploadFile(path string) (string, error) {
 	return abs, nil
 }
 
+// stageArchive makes the archive reachable for all container uploaders: they
+// have /opt/weka/ bind-mounted, but not /tmp/. It puts a hard link into dir, or
+// a copy if dir is on another filesystem, and returns its path and a function
+// that removes it. An archive that is in dir already is used as it is.
+func stageArchive(archive, dir string, sessionID int64) (path string, unstage func()) {
+	name := filepath.Base(archive)
+	staged := filepath.Join(dir, name)
+	src, err := os.Stat(archive)
+	if there, statErr := os.Lstat(staged); statErr == nil {
+		if err == nil && os.SameFile(src, there) {
+			return staged, func() {}
+		}
+		// Another file of that name is not ours to replace.
+		staged = filepath.Join(dir, fmt.Sprintf("%d-%s", sessionID, name))
+	}
+	step(func() {
+		if err = os.Link(archive, staged); err == nil {
+			addExitCleanup(func() { os.Remove(staged) })
+		}
+	})
+	if err != nil {
+		if src != nil {
+			logf("Hard-link not possible (cross-filesystem), copying %d MB to %s...", src.Size()/(1024*1024), dir)
+		}
+		if err := copyPrivate(archive, staged); err != nil {
+			warnf("Could not stage archive under %s (%v); uploader may not be able to access it", dir, err)
+			return archive, func() {}
+		}
+	}
+	return staged, func() { os.Remove(staged) }
+}
+
 func uploadBundle(archivePath string, sessionID int64) error {
 	phase("Uploading to Weka Home")
 
@@ -6214,31 +6373,8 @@ func uploadBundle(archivePath string, sessionID int64) error {
 	hostname, _ := os.Hostname()
 	linkName := fmt.Sprintf("wlc:%d:%s:%s", sessionID, hostname, filename)
 
-	// Stage the file under /opt/weka/ so all container uploaders can reach it.
-	// Wekanode containers have /opt/weka/ bind-mounted but not /tmp/.
-	// Hard-link is instant; fall back to copy if cross-filesystem (tmpfs→ext4).
-	stagedPath := filepath.Join(supportDirs[0], "..", filename)
-	staged := false
-	if err := os.Link(absArchive, stagedPath); err == nil {
-		absArchive = stagedPath
-		staged = true
-		vlogf("Staged via hard-link: %s", stagedPath)
-	} else {
-		if i, e := os.Stat(absArchive); e == nil {
-			logf("Hard-link not possible (cross-filesystem), copying %d MB to /opt/weka/...", i.Size()/(1024*1024))
-		}
-		if copyErr := copyPrivate(absArchive, stagedPath); copyErr == nil {
-			absArchive = stagedPath
-			staged = true
-		} else {
-			warnf("Could not stage archive under /opt/weka/ (%v); uploader may not be able to access it", copyErr)
-		}
-	}
-	defer func() {
-		if staged {
-			os.Remove(stagedPath)
-		}
-	}()
+	absArchive, unstage := stageArchive(absArchive, filepath.Dir(supportDirs[0]), sessionID)
+	defer unstage()
 
 	info, _ := os.Stat(absArchive)
 	var sizeMB int64
@@ -6246,22 +6382,6 @@ func uploadBundle(archivePath string, sessionID int64) error {
 		sizeMB = info.Size() / (1024 * 1024)
 	}
 	estMins := sizeMB / 30
-
-	// Track the currently active symlink for signal cleanup.
-	var mu sync.Mutex
-	var activeLinkPath string
-	setActive := func(p string) { mu.Lock(); activeLinkPath = p; mu.Unlock() }
-	getActive := func() string { mu.Lock(); defer mu.Unlock(); return activeLinkPath }
-
-	linkCleanup := func() {
-		if lp := getActive(); lp != "" {
-			os.Remove(lp)
-		}
-		if staged {
-			os.Remove(stagedPath)
-		}
-	}
-	defer uploadSignalSetup(linkCleanup)()
 
 	// A healthy uploader picks up inotify events nearly immediately and moves
 	// the symlink to .uploaded/ when done. Allow at least 5 min per container
@@ -6281,11 +6401,15 @@ func uploadBundle(archivePath string, sessionID int64) error {
 		linkPath := filepath.Join(supportDir, linkName)
 		uploadedPath := filepath.Join(supportDir, ".uploaded", linkName)
 
-		if err := os.Symlink(absArchive, linkPath); err != nil {
+		step(func() {
+			if err = os.Symlink(absArchive, linkPath); err == nil {
+				addExitCleanup(func() { os.Remove(linkPath); os.Remove(uploadedPath) })
+			}
+		})
+		if err != nil {
 			warnf("Could not create symlink in %s: %v", supportDir, err)
 			continue
 		}
-		setActive(linkPath)
 
 		logf("Queued %s (%d MB) in %s", filename, sizeMB, supportDir)
 		if i == 0 {
@@ -6301,14 +6425,13 @@ func uploadBundle(archivePath string, sessionID int64) error {
 		for time.Now().Before(overallDeadline) {
 			time.Sleep(3 * time.Second)
 
-			if _, err := os.Stat(uploadedPath); err == nil {
+			step(func() { // or the symlink could be gone because of an interrupt
+				_, movedErr := os.Stat(uploadedPath)
+				_, linkErr := os.Lstat(linkPath)
+				success = movedErr == nil || os.IsNotExist(linkErr)
+			})
+			if success {
 				logf("Upload complete (%.0fs)", time.Since(start).Seconds())
-				success = true
-				break
-			}
-			if _, err := os.Lstat(linkPath); os.IsNotExist(err) {
-				logf("Upload complete (%.0fs)", time.Since(start).Seconds())
-				success = true
 				break
 			}
 
@@ -6326,7 +6449,6 @@ func uploadBundle(archivePath string, sessionID int64) error {
 			}
 		}
 
-		setActive("")
 		if _, err := os.Lstat(linkPath); err == nil {
 			os.Remove(linkPath)
 		}
@@ -6609,22 +6731,26 @@ func createPrivate(path string) (*os.File, error) {
 	return f, nil
 }
 
-// copyPrivate copies src to dst, created by createPrivate.
+// copyPrivate copies src to the temporary file dst, created by createPrivate.
+// dst is removed if the copy fails or the run is stopped.
 func copyPrivate(src, dst string) error {
 	in, err := os.Open(src)
 	if err != nil {
 		return err
 	}
 	defer in.Close()
-	out, err := createPrivate(dst)
+	out, _, err := createOutput(dst)
 	if err != nil {
 		return err
 	}
-	if _, err := io.Copy(out, in); err != nil {
-		out.Close()
-		return err
+	_, err = io.Copy(out, in)
+	if closeErr := out.Close(); err == nil {
+		err = closeErr
 	}
-	return out.Close()
+	if err != nil {
+		os.Remove(dst)
+	}
+	return err
 }
 
 // sudoOwner returns the user and group that ran sudo, from the values of
@@ -6849,7 +6975,7 @@ func newCompressedWriter(w io.Writer, compression string) (io.WriteCloser, func(
 		if err != nil {
 			warnf("xz binary not found — falling back to gzip (install xz-utils or xz to use --compression xz)")
 		} else {
-			cmd := exec.Command(xzPath, "-z", "-T0", "-")
+			cmd := groupCommand(runCtx, xzPath, "-z", "-T0", "-")
 			cmd.Stdout = w
 			var stderrBuf bytes.Buffer
 			cmd.Stderr = &stderrBuf
@@ -6883,6 +7009,7 @@ func newCompressedWriter(w io.Writer, compression string) (io.WriteCloser, func(
 			}
 		}
 	}
+	gzipToStdout.Store(w == os.Stdout)
 	gz := gzip.NewWriter(w)
 	return gz, gz.Close, "gzip"
 }
@@ -6906,8 +7033,11 @@ func (x xzWriter) Write(p []byte) (int, error) {
 // finishBundle closes the tar, the compressor and the file (nil for stdout)
 // and returns the first write error of the whole bundle: tar and gzip keep the
 // error of an earlier write. The error of xz comes before that of tar, which
-// only sees the broken pipe.
+// only sees the broken pipe. The bundle of a run that is being stopped is not
+// finished.
 func finishBundle(tw *tar.Writer, finalize func() error, f *os.File) error {
+	defer stopIfInterrupted()
+	stopIfInterrupted()
 	tarErr := tw.Close()
 	err := finalize()
 	if f != nil {
@@ -8521,6 +8651,7 @@ func main() {
 	// first, so it runs last.
 	exitCode := 0
 	defer func() {
+		exiting.Lock() // does not return if exitProcess is at work
 		if exitCode != 0 {
 			os.Exit(exitCode)
 		}
@@ -8541,7 +8672,7 @@ func main() {
 		localOnly          = flag.Bool("local", false, "Collect from local host only (no SSH, no cluster query)")
 		nodeOnly           = flag.Bool("node-only", false, "Skip cluster-wide weka commands; collect only node-local data (used internally by SSH collection)")
 		upload             = flag.Bool("upload", false, "Upload the collected archive to Weka Home (requires 'weka cloud enable')")
-		cmdTimeout         = flag.Duration("cmd-timeout", 120*time.Second, "Timeout per command")
+		cmdTimeout         = flag.Duration("cmd-timeout", 120*time.Second, "Time limit per command; the command and everything it started are stopped")
 		statsTimeout       = flag.Duration("stats-timeout", 5*time.Minute, "Timeout per weka stats command (stats queries can be slow on large clusters)")
 		noStats            = flag.Bool("no-stats", false, "Skip weka stats commands (useful on large or heavily loaded clusters)")
 		noShellHistoryFlag = flag.Bool("no-shell-history", false, "Skip collecting /root/.bash_history from nodes (history may contain credentials or tokens)")
@@ -8561,6 +8692,7 @@ func main() {
 		collectTracesFlag  = flag.Bool("collect-traces", false, "Collect traces via trace_extractor (WEKA v5.x+ only; requires --start-time; window capped at 1 hour)")
 		traceExtractorPath = flag.String("trace-extractor-path", "", "Path to trace_extractor binary (default: auto-discover alongside wlc binary or in PATH)")
 		traceTimeoutFlag   = flag.Duration("trace-timeout", defaultTraceTimeout, "Maximum run time of trace_extractor on each node (e.g. 10m, 30m)")
+		stopOnStdinEOF     = flag.Bool("stop-on-stdin-eof", false, "Internal: stop the run when stdin is closed (set by the orchestrator, which holds it open)")
 		traceSkipFlag      = flag.String("trace-skip-reason", "", "Internal: why this node collects no traces (set by the orchestrator when trace_extractor could not be deployed)")
 	)
 	var hosts multiStringFlag
@@ -8636,18 +8768,25 @@ func main() {
 			errorf("--upload-file: %v", err)
 			os.Exit(1)
 		}
+		startSignalHandler()
 		if err := uploadBundle(abs, 0); err != nil {
 			errorf("Upload failed: %v", err)
-			os.Exit(1)
+			exitProcess(1)
 		}
 		return
+	}
+
+	// From here on an interrupt or termination stops the commands of the run
+	// and removes its temporary files, see exitProcess.
+	startSignalHandler()
+	if *stopOnStdinEOF {
+		go watchStdin()
 	}
 
 	// ── acquire run lock ─────────────────────────────────────────────────
 	// Prevents two concurrent collections on the same node from colliding on
 	// remote SSH state, disk-space checks, and signal-handler cleanups. The
-	// lock is released on normal exit (defer) and inside the cluster-mode
-	// signal handler below.
+	// lock is released on normal exit (defer) and by exitProcess.
 	//
 	// Skipped for --node-only invocations: those are SSH-launched sub-tasks
 	// of an orchestrator that already holds its own lock. Acquiring here too
@@ -8660,14 +8799,8 @@ func main() {
 			os.Exit(1)
 		}
 		defer releaseRunLock()
+		addExitCleanup(releaseRunLock)
 	}
-
-	// Until a more specific handler takes over (the cluster handler, or
-	// uploadBundle's), an interrupt or termination runs the exit cleanups:
-	// the trace step's temp dir and extractor, an extractor copy, an
-	// unfinished output file. Without it a node killed by the orchestrator's
-	// pkill or by timeout(1) left its partial trace archive in $TMPDIR.
-	startEarlySignalHandler(!*nodeOnly)
 
 	// ── open debug log file ───────────────────────────────────────────────
 	// Skip when output is stdout (--output -): this is a remote node collection
@@ -8788,14 +8921,20 @@ func main() {
 		// The orchestrating node runs the extractor directly (remote nodes get
 		// chmod +x in the ssh command). If it is not executable, run a copy.
 		if resolvedTraceExtractorPath != "" {
-			p, cleanup, err := executableTraceExtractor(resolvedTraceExtractorPath)
+			var p string
+			var cleanup func()
+			var err error
+			step(func() {
+				if p, cleanup, err = executableTraceExtractor(resolvedTraceExtractorPath); err == nil {
+					addExitCleanup(cleanup)
+				}
+			})
 			if err != nil {
 				errorf("--collect-traces: %s: %v", resolvedTraceExtractorPath, err)
 				exitCode = 1
 				return
 			}
 			defer cleanup()
-			addExitCleanup(cleanup)
 			traceExtractorSource = resolvedTraceExtractorPath
 			if p != resolvedTraceExtractorPath {
 				logf("Traces:   %s is not executable; running a copy (%s)", resolvedTraceExtractorPath, p)
@@ -9011,6 +9150,10 @@ func main() {
 	if *localOnly {
 		localStart := time.Now()
 		phase("Local collection")
+		if *nodeOnly && *upload && !toStdout {
+			// Nobody looks for the bundle on this node after an interrupt.
+			addExitCleanup(func() { os.Remove(outPath) })
+		}
 		if err := writeArchive(outPath, toStdout, *profileStr, from, to, *cmdTimeout, *statsTimeout, *noStats, *nodeOnly, containerNames, nil, extraCmds, *compression); err != nil {
 			exitCode = 1
 			if *nodeOnly && *upload && !toStdout {
@@ -9120,38 +9263,8 @@ func main() {
 		errorf("Could not determine executable path: %v", err)
 		exitProcess(1)
 	}
-	// ── signal handler: clean up remote processes on interrupt ───────────
-	// On Ctrl+C, SIGTERM or SIGHUP (terminationSignals), SSH to every host that is
-	// currently being collected and kill the remote weka-log-collector process
-	// and its binary. We wait for all kills to complete before exiting so we
-	// don't leave orphaned processes consuming CPU/disk on production nodes.
-	stopEarlySignalHandler()
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, terminationSignals()...)
-	clusterSignalHandler.Store(true)
-	go func() {
-		<-sigCh
-		logf("\nInterrupted — killing remote processes and cleaning up...")
-		remoteBin := remoteBinPath()
-		killCmd := remoteKillCommand(remoteBin)
-		var cleanupWg sync.WaitGroup
-		activeRemoteHosts.Range(func(k, _ interface{}) bool {
-			host := k.(string)
-			cleanupWg.Add(1)
-			go func() {
-				defer cleanupWg.Done()
-				args := append(sshArgs(), sshTarget(host), killCmd)
-				exec.Command("ssh", args...).Run() //nolint:errcheck // best-effort cleanup
-			}()
-			return true
-		})
-		cleanupWg.Wait()
-		runExitCleanups()
-		releaseRunLock()
-		logf("Cleanup complete.")
-		os.Exit(1)
-	}()
-	defer signal.Stop(sigCh)
+	// If the run is stopped, no collector may keep running on the hosts.
+	addExitCleanup(cleanRemoteHosts)
 
 	// ── per-node space pre-check ──────────────────────────────────────────
 	// Check available space on every cluster node in parallel before collection
@@ -9341,6 +9454,7 @@ func main() {
 	// Non-upload path: collect all nodes, merge into single central archive.
 	phase("Collecting from cluster hosts")
 	results := collectCluster(clusterHosts, nodeDisplayMap, selfPath, *profileStr, from, to, *cmdTimeout, 10, containerNames)
+	stopIfInterrupted()
 	phase("Writing archive")
 	if merged, err := writeMergedArchive(outPath, toStdout, results, *profileStr, from, to, *cmdTimeout, *statsTimeout, *noStats, collectionStart, extraCmds, *compression); merged == 0 || err != nil {
 		exitCode = 1
@@ -9397,6 +9511,7 @@ func collectCluster(hosts []string, displayNames map[string]string, selfPath, pr
 		}()
 	}
 	wg.Wait()
+	cleanRemoteHosts() // those whose ssh session broke
 	return append(results, failures...)
 }
 
@@ -9412,35 +9527,18 @@ func uploadFromHost(host, displayName, selfPath, profile string, from, to time.T
 	sshTarget := sshTarget(host)
 	remoteBin := remoteBinPath()
 
-	// Register this host as active so the signal handler can kill it on interrupt.
-	activeRemoteHosts.Store(host, remoteBin)
 	defer activeRemoteHosts.Delete(host)
-
 	sshTimeout, remoteShellCmd := uploadRemoteCommand(host, remoteBin, profile, from, to, containerNames, sessionID, compression, sshTimeout)
 
-	var stderrBuf bytes.Buffer
-	sshCmd := exec.Command("ssh", append(sshArgs(), sshTarget, remoteShellCmd)...)
-	sshCmd.Stderr = &stderrBuf
-	if err := sshCmd.Run(); err != nil {
-		if exitErr, ok := err.(*exec.ExitError); ok {
-			exitCode := exitErr.ExitCode()
-			errMsg := redactText(strings.TrimSpace(stderrBuf.String()))
-			if exitCode == 124 {
-				return "", fmt.Errorf("timed out after %s — collection/upload took too long", sshTimeout)
-			}
-			if exitCode == 137 {
-				vlogf("[%s] remote output:\n%s", host, errMsg)
-				return "", fmt.Errorf("process killed (OOM) — try --start-time to reduce size: %s", remoteErrorSummary(errMsg))
-			}
-			// The full node output goes to the debug log (and --verbose); the
-			// returned error keeps only the cause.
-			vlogf("[%s] remote output:\n%s", host, errMsg)
-			return "", remoteFailure(exitCode, errMsg)
-		}
-		return "", fmt.Errorf("SSH error: %v", err)
+	stderr, err := runOnNode(host, remoteShellCmd, sshTimeout, nil)
+	if err != nil {
+		// The full node output goes to the debug log (and --verbose); the
+		// returned error keeps only the cause.
+		vlogf("[%s] remote output:\n%s", host, stderr)
+		return "", err
 	}
-	exec.Command("ssh", append(sshArgs(), sshTarget, remoteUploadCleanupCommand())...).Run() //nolint:errcheck
-	return remoteTraceLine(stderrBuf.String()), nil
+	_, _ = sshOutput("ssh", append(sshArgs(), sshTarget, remoteUploadCleanupCommand())...)
+	return remoteTraceLine(stderr), nil
 }
 
 // remoteUploadCleanupCommand removes a node's debug logs after a successful
@@ -9544,13 +9642,13 @@ func writeArchive(outPath string, toStdout bool, profile string, from, to time.T
 		outWriter = os.Stdout
 		outDesc = "<stdout>"
 	} else {
-		f, err := createPrivate(outPath)
+		f, done, err := createOutput(outPath)
 		if err != nil {
 			errorf("Cannot create output file %s: %v", outPath, err)
 			errorf("Tip: check write permissions or use --output /data/weka-logs.tar.gz")
 			exitProcess(1)
 		}
-		archiveDone = removeOnInterrupt(outPath)
+		archiveDone = done
 		outFile = f
 		outWriter = f
 		outDesc = outPath
@@ -9738,14 +9836,14 @@ func writeMergedArchive(outPath string, toStdout bool, results []HostResult, pro
 
 	archiveDone := func() {}
 	if !toStdout {
-		f, err := createPrivate(outPath)
+		f, done, err := createOutput(outPath)
 		if err != nil {
 			errorf("Cannot create output file %s: %v", outPath, err)
 			errorf("Tip: check write permissions or use --output /data/weka-logs.tar.gz")
 			reportKeptArchives(results)
 			exitProcess(1)
 		}
-		archiveDone = removeOnInterrupt(outPath)
+		archiveDone = done
 		out, outFile = f, f
 		outDesc = outPath
 	}
@@ -9843,7 +9941,9 @@ func writeMergedArchive(outPath string, toStdout bool, results []HostResult, pro
 			hostManifest, mergeErr = mergeArchive(tw, f, archiveRoot)
 			f.Close()
 		}
-		if writeErr = flush(); writeErr != nil {
+		writeErr = flush()
+		stopIfInterrupted() // the archive may be gone, that is no failed host
+		if writeErr != nil {
 			errorf("[%s] not merged: %v", r.Host, writeErr)
 			kept = append(kept, r)
 			continue
@@ -9986,11 +10086,15 @@ func checkMergeSpace(outPath string, size int64) error {
 	return fmt.Errorf("not merged: only %d MB free on %s, need about %d MB", di.AvailMB, di.Path, need)
 }
 
-// reportKeptArchives prints the host archives that are still on this host.
+// reportKeptArchives prints the host archives that are still on this host. From
+// here on they also stay if the run ends early.
 func reportKeptArchives(results []HostResult) {
 	var lines []string
 	for _, r := range results {
 		if info, err := os.Stat(r.TempFile); r.Err == nil && err == nil {
+			if r.keep != nil {
+				r.keep()
+			}
 			lines = append(lines, fmt.Sprintf("  %s  (host %s, %d KB)", r.TempFile, r.Host, info.Size()/1024))
 		}
 	}
@@ -10063,7 +10167,8 @@ OPTIONS
   --upload             Upload archive to Weka Home (requires weka cloud enabled)
   --upload-file FILE   Upload a specific file to Weka Home (must be under /opt/weka/weka-log-collector, ≤50 MB, .tar.gz/.tar.xz/.log/.txt/.json/.out)
   --extra-commands     Run extra commands from /opt/weka/weka-log-collector/extra-commands (orchestrator only)
-  --cmd-timeout DUR    Per-command timeout (default: 120s)
+  --cmd-timeout DUR    Time limit per command (default: 120s); the command and
+                       everything it started are stopped
   --no-shell-history   Skip collecting /root/.bash_history from nodes (history may contain credentials or tokens)
   --force              Override the run lock (use only when an earlier run is known to be hung)
   --verbose            Detailed per-file/command progress
