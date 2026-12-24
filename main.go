@@ -6838,10 +6838,12 @@ func archiveExt(compression string) string {
 //   - the compression actually used ("gzip" or "xz")
 //
 // For "xz", it execs the system xz binary with -T0 (multi-threaded). If xz is
-// not on PATH, it warns and falls back to gzip. gzipLevel is only used for gzip.
+// not on PATH, it warns and falls back to gzip.
 // w is given to xz as it is: xz then writes to the file itself and can say why
 // a write failed.
-func newCompressedWriter(w io.Writer, compression string, gzipLevel int) (io.WriteCloser, func() error, string) {
+// gzip runs at its default level: level 9 makes logs only a few percent smaller
+// and is many times slower on trace archives, which are compressed already.
+func newCompressedWriter(w io.Writer, compression string) (io.WriteCloser, func() error, string) {
 	if compression == "xz" {
 		xzPath, err := exec.LookPath("xz")
 		if err != nil {
@@ -6881,10 +6883,7 @@ func newCompressedWriter(w io.Writer, compression string, gzipLevel int) (io.Wri
 			}
 		}
 	}
-	gz, err := gzip.NewWriterLevel(w, gzipLevel)
-	if err != nil {
-		gz, _ = gzip.NewWriterLevel(w, gzip.DefaultCompression)
-	}
+	gz := gzip.NewWriter(w)
 	return gz, gz.Close, "gzip"
 }
 
@@ -8123,7 +8122,7 @@ func runK8sMode(args []string) int {
 		os.Exit(1)
 	}
 
-	cw, finalize, _ := newCompressedWriter(outFile, *compression, gzip.BestCompression)
+	cw, finalize, _ := newCompressedWriter(outFile, *compression)
 	tw := tar.NewWriter(cw)
 
 	archiveRoot := "k8s"
@@ -9557,7 +9556,7 @@ func writeArchive(outPath string, toStdout bool, profile string, from, to time.T
 		outDesc = outPath
 	}
 
-	cw, finalize, _ := newCompressedWriter(outWriter, compression, gzip.BestCompression)
+	cw, finalize, _ := newCompressedWriter(outWriter, compression)
 	tw := tar.NewWriter(cw)
 
 	// Always collect node-local data only. Cluster-wide commands (NodeLocal==false)
@@ -9751,11 +9750,7 @@ func writeMergedArchive(outPath string, toStdout bool, results []HostResult, pro
 		outDesc = outPath
 	}
 
-	// DefaultCompression (level 6) for the merge pass: the content is raw log
-	// data just like the per-node archives, compresses well at any level, and
-	// level 9 costs 3-4x more CPU for <5% size benefit — too expensive on a
-	// live Weka node receiving parallel SSH streams from the whole cluster.
-	cw, finalize, _ := newCompressedWriter(out, compression, gzip.DefaultCompression)
+	cw, finalize, _ := newCompressedWriter(out, compression)
 	tw := tar.NewWriter(cw)
 
 	// ── run cluster-wide weka commands once on the orchestrator ───────────

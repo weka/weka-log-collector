@@ -3692,7 +3692,7 @@ func TestXzFailureDoesNotBlock(t *testing.T) {
 		stubPath(t, map[string]string{"xz": c.script + "\n"})
 		done := make(chan error, 1)
 		go func() {
-			cw, finalize, _ := newCompressedWriter(io.Discard, "xz", gzip.DefaultCompression)
+			cw, finalize, _ := newCompressedWriter(io.Discard, "xz")
 			tw := tar.NewWriter(cw)
 			_ = addBytesToArchive(tw, "a", bytes.Repeat([]byte("line\n"), 1<<20))
 			done <- finishBundle(tw, finalize, nil)
