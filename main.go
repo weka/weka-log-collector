@@ -28,6 +28,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -45,18 +46,23 @@ const version = "0.1.0"
 //   - output archives  (bundles/ subdirectory)
 //   - per-run debug logs  (logs/ subdirectory)
 //   - self-deployed binary
-const (
-	wlcBaseDir        = "/opt/weka/weka-log-collector"
-	wlcBundlesDir     = wlcBaseDir + "/bundles"
-	wlcLogsDir        = wlcBaseDir + "/logs"
-	wlcRunLock        = "/tmp/weka-log-collector.lock"
-	uploadFileMaxSize = 50 * 1024 * 1024 // 50 MB
-
-	traceExtractorBin = "trace_extractor"
+//
+// Variables, so that a test run does not use them.
+var (
+	wlcBaseDir    = "/opt/weka/weka-log-collector"
+	wlcBundlesDir = wlcBaseDir + "/bundles"
+	wlcLogsDir    = wlcBaseDir + "/logs"
+	wlcRunLock    = "/tmp/weka-log-collector.lock"
 	// legacyTraceExtractorPath is where older wlc versions deployed the
 	// extractor; still checked by findTraceExtractor as a last resort.
 	legacyTraceExtractorPath = wlcBaseDir + "/" + traceExtractorBin
-	traceMaxWindow           = time.Hour
+)
+
+const (
+	uploadFileMaxSize = 50 * 1024 * 1024 // 50 MB
+
+	traceExtractorBin = "trace_extractor"
+	traceMaxWindow    = time.Hour
 )
 
 // ── time parsing ─────────────────────────────────────────────────────────────
@@ -66,14 +72,14 @@ var relativeTimeRe = regexp.MustCompile(
 )
 
 // rotatedFileSuffixRe matches filename suffixes that indicate a rotated/archived log file.
-// Matches: .1  .2  .gz  -20260301  -20251030T231050.log (dated build artifacts)
+// Matches: .1  .2  .gz  .xz  -20260301  -20251030T231050.log (dated build artifacts)
 // Does NOT match: .log  .json  (current active log extensions without an embedded timestamp)
 //
 // The -YYYYMMDDTHHMMSS.log case catches Weka driver build logs in
 // /opt/weka/data/driver/weka-driver/log/build-*.log — each is a one-shot
 // snapshot per kernel module rebuild, not an active tail, so they belong in
 // the rotation family and should be filtered by mtime against the time window.
-var rotatedFileSuffixRe = regexp.MustCompile(`(\.\d+|\.gz|-\d{8}|-\d{8}T\d{6}\.log)$`)
+var rotatedFileSuffixRe = regexp.MustCompile(`(\.\d+|\.gz|\.xz|\.zst|\.bz2|-\d{8}|-\d{8}T\d{6}\.log)$`)
 
 // ansiEscape matches ANSI/VT100 escape sequences (e.g. ESC[32m, ESC[0m).
 // Some containers (e.g. the Weka operator manager) emit colored log output;
@@ -91,7 +97,15 @@ func stripANSI(b []byte) []byte { return ansiEscape.ReplaceAll(b, nil) }
 // non-secret is far less harmful than leaking a credential. Plurals
 // (credentials:, passwords:, api_keys:) match too.
 var sensitiveKeyRe = regexp.MustCompile(
-	`(?i)(password|passwd|passphrase|pwd|pass|token|secret|secret[-_]?id|secret[-_]?key|api[-_]?key|auth|authtok|credential|private[-_]?key|access[-_]?key|signing[-_]?key)s?\s*:`)
+	`(?i)(password|passwd|passphrase|pwd|pass|token|secret|secret[-_]?id|secret[-_]?key|api[-_]?key|auth|authtok|credential|private[-_]?key|access[-_]?key|signing[-_]?key|` + secretNameEnds + `)s?\s*:`)
+
+// secretNameEnds matches names that hold a secret only when they end there:
+// masterKey, but not masterKeyName.
+const secretNameEnds = `(?:private|master|wrapped)[\w.-]*key|role[-_]?id`
+
+// jsonKeyName is a quoted key name that holds a credential: a credential
+// word anywhere in it, or secretNameEnds at its end.
+const jsonKeyName = `[\w.-]*(?:(?:password|passwd|pwd|pass|token|secret|api[-_]?key|auth|credential|private[-_]?key|access[-_]?key|signing[-_]?key)[\w.-]*|(?:` + secretNameEnds + `)s?)`
 
 // jsonSensitiveValueRe matches a JSON `"key": "value"` pair where the key
 // contains a credential-like substring. Captures the prefix (key + colon +
@@ -101,7 +115,7 @@ var sensitiveKeyRe = regexp.MustCompile(
 // honours backslash escapes ("a\"b" is one string); a string that only ends at
 // an escaped quote is still taken as the fallback.
 var jsonSensitiveValueRe = regexp.MustCompile(
-	`(?i)("[\w.-]*(?:password|passwd|pwd|pass|token|secret|api[-_]?key|auth|credential|private[-_]?key|access[-_]?key|signing[-_]?key)[\w.-]*"\s*:\s*)(?:"(?:[^"\\\n]|\\.)*"|"[^"\n]*")`)
+	`(?i)("` + jsonKeyName + `"\s*:\s*)(?:"(?:[^"\\\n]|\\.)*"|"[^"\n]*")`)
 
 // jsonSingleQuotedValueRe and jsonEscapedValueRe are the same key/value pair
 // as jsonSensitiveValueRe, written as a Python-style dict ('password': 'x')
@@ -109,9 +123,9 @@ var jsonSensitiveValueRe = regexp.MustCompile(
 // Both appear inside ordinary text lines (journal, output.log).
 var (
 	jsonSingleQuotedValueRe = regexp.MustCompile(
-		`(?i)('[\w.-]*(?:password|passwd|pwd|pass|token|secret|api[-_]?key|auth|credential|private[-_]?key|access[-_]?key|signing[-_]?key)[\w.-]*'[ \t]*:[ \t]*)'[^'\n]*'`)
+		`(?i)('` + jsonKeyName + `'[ \t]*:[ \t]*)'[^'\n]*'`)
 	jsonEscapedValueRe = regexp.MustCompile(
-		`(?i)(\\"[\w.-]*(?:password|passwd|pwd|pass|token|secret|api[-_]?key|auth|credential|private[-_]?key|access[-_]?key|signing[-_]?key)[\w.-]*\\"[ \t]*:[ \t]*\\")` +
+		`(?i)(\\"` + jsonKeyName + `\\"[ \t]*:[ \t]*\\")` +
 			escapedStringBody + `(\\")`)
 )
 
@@ -122,27 +136,20 @@ var (
 // not escaped consistently, so nothing is redacted less than before.
 const escapedStringBody = `(?:(?:[^"\\\n]|\\\\(?:\\\\|\\"|[^"\\\n])|\\[^"\\\n])*|(?:[^"\\\n]|\\[^"\n])*)`
 
-// jsonSensitiveArrayRe matches a JSON `"key": [...]` pair where the key contains
-// a credential-like substring and the value is a JSON array. Needed for fields
-// like join_secret that Weka stores as single-element string arrays.
+// jsonSensitiveArrayRe matches a JSON `"key": [...]` pair on one line where the
+// key contains a credential-like substring and the value is a JSON array.
+// redactSensitiveJSON handles arrays that parse; this is for those that do not.
 var jsonSensitiveArrayRe = regexp.MustCompile(
-	`(?i)("[\w.-]*(?:password|passwd|pwd|pass|token|secret|api[-_]?key|auth|credential|private[-_]?key|access[-_]?key|signing[-_]?key)[\w.-]*"\s*:\s*)\[(?:"(?:[^"\\]|\\(?s:.))*"|"[^"]*"|[^"\]])*\]`)
+	`(?i)("` + jsonKeyName + `"\s*:\s*)\[(?:"(?:[^"\\]|\\.)*"|"[^"]*"|[^"\]])*\]`)
 
-// jsonUnclosedArrayRe is the same pair when the content ends inside the array
-// (output cut short there), including a value string cut in the middle, and
-// jsonUnclosedValueRe a string value cut in the middle. Their strings honour
-// backslash escapes, so neither can match valid JSON, where every array and
-// string is closed. (The closed patterns also accept a string ended by an
-// escaped quote, a fallback for text that only looks like JSON.)
+// jsonUnclosedArrayRe and jsonUnclosedValueRe are the same pair when the line
+// ends inside the array or inside the string (a log line cut short). Their
+// strings honour backslash escapes, so neither can match a value that is
+// closed on the line.
 var jsonUnclosedArrayRe = regexp.MustCompile(
-	`(?i)("[\w.-]*(?:password|passwd|pwd|pass|token|secret|api[-_]?key|auth|credential|private[-_]?key|access[-_]?key|signing[-_]?key)[\w.-]*"\s*:\s*)\[(?:"(?:[^"\\]|\\(?s:.))*"|[^"\]])*(?:"(?:[^"\\]|\\(?s:.))*\\?)?\z`)
+	`(?i)("` + jsonKeyName + `"\s*:\s*)\[(?:"(?:[^"\\]|\\.)*"|[^"\]])*(?:"(?:[^"\\]|\\.)*\\?)?\z`)
 var jsonUnclosedValueRe = regexp.MustCompile(
-	`(?i)("[\w.-]*(?:password|passwd|pwd|pass|token|secret|api[-_]?key|auth|credential|private[-_]?key|access[-_]?key|signing[-_]?key)[\w.-]*"\s*:\s*)"(?:[^"\\\n]|\\.)*\\?\z`)
-
-// unclosedArrayTail is how much of the end of the content jsonUnclosedArrayRe
-// looks at: an array cut at the end starts well within it, and scanning only
-// the tail keeps large inputs fast.
-const unclosedArrayTail = 64 << 10
+	`(?i)("` + jsonKeyName + `"\s*:\s*)"(?:[^"\\\n]|\\.)*\\?\z`)
 
 // redactSensitiveYAML replaces the value of any YAML/text line whose key matches
 // sensitiveKeyRe with [REDACTED]. Only single-line scalar values are redacted;
@@ -169,30 +176,339 @@ func redactSensitiveYAMLLine(line []byte) []byte {
 	return line
 }
 
-// redactSensitiveJSON replaces the value of any JSON key whose name contains a
-// credential-like substring with [REDACTED]. Handles both string scalar values
-// ("key": "val") and array values ("key": [...]) — the latter covers fields like
-// join_secret that Weka stores as single-element arrays — and an array the
-// content ends inside.
+// Key names for redactSensitiveJSON. credentialNameRe names hold a credential
+// as a string or an array (join_secret), but also counters, timeouts and
+// nested settings, which stay. secretNameRe names hold one whatever its type.
+// keyBytesNameRe names hold one when the value is an array of numbers.
+var (
+	credentialNameRe = regexp.MustCompile(`(?i)^` + jsonKeyName + `$`)
+	secretNameRe     = regexp.MustCompile(
+		`(?i)(?:` + secretNameEnds + `|(?:private|master|wrapped)[\w.-]*key[-_]?bytes|(?:api|access|secret|signing)[-_]?key|key[-_]?pem|password|passwd|passphrase)s?$`)
+	keyBytesNameRe = regexp.MustCompile(`(?i)key(?:[-_]?bytes)?$`)
+)
+
+// redactSensitiveJSON replaces whole JSON values of credential-named keys with
+// [REDACTED], over several lines and with everything nested in them. It works
+// on any text: a value is taken from where it starts, so it does not matter
+// whether the text around it is a JSON document, one cut short or a log.
 func redactSensitiveJSON(b []byte) []byte {
-	// The end-of-content passes run first: a closed-pattern match on a cut
-	// value (taking an escaped quote as the end) would hide the rest of it.
-	b = redactUnclosedTail(b, jsonUnclosedArrayRe, `["[REDACTED]"`)
-	b = redactUnclosedTail(b, jsonUnclosedValueRe, `"[REDACTED]`)
-	b = jsonSensitiveValueRe.ReplaceAll(b, []byte(`$1"[REDACTED]"`))
-	b = jsonSensitiveArrayRe.ReplaceAll(b, []byte(`$1["[REDACTED]"]`))
+	var out []byte
+	last, off := 0, 0 // b[last:] not yet copied to out
+	bad := 0          // where the last broken object or array breaks
+	for {
+		i := bytes.IndexByte(b[off:], ':')
+		if i < 0 {
+			break
+		}
+		off += i + 1
+		name := quotedKeyBefore(b, off-1, '"')
+		if !hasCredentialHint(name) {
+			continue
+		}
+		start := off + indent(b[off:]) // not over a line break: a log line can end here
+		if start == len(b) || !isSecretJSON(name, b[start:]) {
+			continue
+		}
+		end, ok := jsonValueEnd(b, start, bad)
+		if ok && isEmptyJSON(b[start:end]) {
+			continue
+		}
+		if !ok {
+			if b[start] != '[' && b[start] != '{' {
+				continue // left to the line patterns
+			}
+			bad = end
+			if end = brokenJSONEnd(b, start, bad); end < 0 {
+				continue
+			}
+		}
+		out = append(out, b[last:start]...)
+		if b[start] == '[' {
+			out = append(out, `["[REDACTED]"]`...)
+		} else {
+			out = append(out, `"[REDACTED]"`...)
+		}
+		last, off = end, end
+	}
+	if out == nil {
+		return b
+	}
+	return append(out, b[last:]...)
+}
+
+// isSecretJSON reports whether the JSON value that v starts with is a secret
+// under this key name. Only its type is looked at, and for an array its first
+// element.
+func isSecretJSON(name, v []byte) bool {
+	switch v[0] {
+	case '"':
+		return credentialNameRe.Match(name)
+	case '[':
+		if credentialNameRe.Match(name) || secretNameRe.Match(name) {
+			return true
+		}
+		v = bytes.TrimLeft(v, "[ \t\r\n")
+		return len(v) > 0 && isJSONNumberStart(v[0]) && keyBytesNameRe.Match(name) &&
+			!bytes.Contains(asciiLower(name), []byte("public"))
+	}
+	return (v[0] == '{' || isJSONNumberStart(v[0])) && secretNameRe.Match(name)
+}
+
+func isJSONNumberStart(c byte) bool { return c == '-' || '0' <= c && c <= '9' }
+
+// isEmptyJSON reports whether v is "", [] or {}.
+func isEmptyJSON(v []byte) bool {
+	return len(v) >= 2 && !isJSONNumberStart(v[0]) && len(bytes.TrimSpace(v[1:len(v)-1])) == 0
+}
+
+// jsonValueEnd returns the end of the JSON value that starts at b[start], or
+// len(b) when the content ends inside it. If it is not valid JSON, ok is false
+// and end is where it breaks. bad is where the value before it broke: an
+// object or array that starts inside that one breaks there too, unless it is a
+// short complete one. So many open brackets are not read to the end each time.
+func jsonValueEnd(b []byte, start, bad int) (end int, ok bool) {
+	limit := len(b)
+	if start < bad && b[start] != '"' {
+		limit = min(bad, start+512)
+	}
+	dec := json.NewDecoder(bytes.NewReader(b[start:limit]))
+	var v json.RawMessage
+	err := dec.Decode(&v)
+	var syntaxErr *json.SyntaxError
+	switch {
+	case err == nil:
+		return start + int(dec.InputOffset()), true
+	case limit < len(b):
+		return bad, false
+	case errors.Is(err, io.ErrUnexpectedEOF):
+		return len(b), true
+	case errors.As(err, &syntaxErr):
+		return start + int(syntaxErr.Offset) - 1, false
+	}
+	return start, false
+}
+
+// jsonScalarLineRe is a line with one scalar of a pretty-printed object or
+// array, with or without its key. A string may be cut.
+var jsonScalarLineRe = regexp.MustCompile(
+	`^\s*(?:"(?:[^"\\]|\\.)*"\s*:\s*)?(?:"(?:[^"\\]|\\.)*\\?"?|-?\d[\d.eE+-]*|true|false|null)\s*,?\s*$`)
+
+// brokenJSONEnd returns how far to redact the object or array that starts at
+// b[start] and is no longer valid JSON at b[bad], for example because it was
+// cut and another log line follows. These are the rest of its first line and
+// the lines after it that are indented deeper or hold a single scalar. It
+// returns -1 if the value breaks on its first line: that is left to the line
+// patterns.
+func brokenJSONEnd(b []byte, start, bad int) int {
+	nl := bytes.IndexByte(b[start:min(len(b), bad+1)], '\n')
+	if nl < 0 && len(bytes.TrimSpace(b[bad:min(len(b), bad+1)])) > 0 {
+		return -1
+	}
+	key := indent(b[bytes.LastIndexByte(b[:start], '\n')+1:])
+	line, _, _ := bytes.Cut(b[start:], []byte("\n"))
+	end := start + len(line)
+	for end < len(b) {
+		line, _, _ = bytes.Cut(b[end+1:], []byte("\n"))
+		if len(bytes.TrimSpace(line)) == 0 || indent(line) <= key && !jsonScalarLineRe.Match(line) {
+			break
+		}
+		end += 1 + len(line)
+	}
+	return start + len(bytes.TrimRight(b[start:end], " \t\r"))
+}
+
+// indent returns the number of spaces and tabs that line starts with.
+func indent(line []byte) int { return len(line) - len(bytes.TrimLeft(line, " \t")) }
+
+// variableNameRe are the names whose value redactNameValuePairs replaces
+// (DBPASS and DB_PASSWORD_1, but not NO_BYPASS).
+var variableNameRe = regexp.MustCompile(`(?i)(?:` + assignmentWords + `|_auth|(?:^|[^y])pass|^pwd)s?(?:_?\d+)?$`)
+
+// nameValueRes match an environment variable as kubectl prints it: name and
+// value next to each other in JSON, in JSON inside a JSON string (the
+// last-applied-configuration annotation) and in YAML. Group 1 is the name,
+// group 2 the value.
+var nameValueRes = []*regexp.Regexp{
+	regexp.MustCompile(`"name"\s*:\s*"([\w.-]+)"\s*,\s*"value"\s*:\s*"((?:[^"\\\n]|\\.)+)`),
+	regexp.MustCompile(`\\"name\\"\s*:\s*\\"([\w.-]+)\\"\s*,\s*\\"value\\"\s*:\s*\\"(` + escapedStringBody + `)(?:\\"|\n|$)`),
+	regexp.MustCompile(`name:[ \t]*["']?([\w.-]+)["']?[ \t]*\r?\n[ \t]*value:[ \t]*([^\s](?:.*[^\s])?)`),
+}
+
+// redactNameValuePairs replaces the value of variables with a credential name.
+func redactNameValuePairs(b []byte) []byte {
+	if !bytes.Contains(b, []byte("value")) {
+		return b
+	}
+	for _, re := range nameValueRes {
+		var out []byte
+		last := 0
+		for _, m := range re.FindAllSubmatchIndex(b, -1) {
+			if m[0] < last {
+				continue // inside the value before
+			}
+			yaml := b[m[0]] == 'n'
+			if yaml && m[0] > 0 && !isRegexpSpace(b[m[0]-1]) || !variableNameRe.Match(b[m[2]:m[3]]) {
+				continue // hostname: or a harmless name
+			}
+			if v := b[m[4]:m[5]]; len(v) == 0 || yaml && len(bytes.Trim(v, `"'`)) == 0 {
+				continue
+			}
+			out = append(append(out, b[last:m[4]]...), "[REDACTED]"...)
+			last = m[5]
+			if yaml {
+				out, last = redactYAMLContinuation(out, b, last)
+			}
+		}
+		if out != nil {
+			b = append(out, b[last:]...)
+		}
+	}
 	return b
 }
 
-// redactUnclosedTail replaces what follows group 1 of an end-anchored match
-// of re in the last unclosedArrayTail bytes of b with repl.
-func redactUnclosedTail(b []byte, re *regexp.Regexp, repl string) []byte {
-	tail := max(len(b)-unclosedArrayTail, 0)
-	if loc := re.FindSubmatchIndex(b[tail:]); loc != nil {
-		end := tail + loc[3]
-		b = append(b[:end:end], repl...)
+// redactYAMLContinuation redacts the lines of a value that goes on after its
+// first line, which ends at b[pos]: those indented deeper than its key. It
+// returns out with what was copied from b, and the new position in b.
+func redactYAMLContinuation(out, b []byte, pos int) ([]byte, int) {
+	key := indent(b[bytes.LastIndexByte(b[:pos], '\n')+1:])
+	for end := pos; ; {
+		nl := bytes.IndexByte(b[end:], '\n')
+		if nl < 0 {
+			return out, pos
+		}
+		start := end + nl + 1
+		line, _, _ := bytes.Cut(b[start:], []byte("\n"))
+		text := bytes.TrimSpace(line)
+		end = start
+		if len(text) == 0 {
+			continue
+		}
+		n := indent(line)
+		if n <= key {
+			return out, pos
+		}
+		out = append(append(out, b[pos:start+n]...), "[REDACTED]"...)
+		pos = start + n + len(text)
+		end = pos
 	}
-	return b
+}
+
+// redactUnclosedTail replaces what follows group 1 of an end-anchored match
+// of re with repl.
+func redactUnclosedTail(line []byte, re *regexp.Regexp, repl string) []byte {
+	if loc := re.FindSubmatchIndex(line); loc != nil {
+		line = append(line[:loc[3]:loc[3]], repl...)
+	}
+	return line
+}
+
+// pemBase64 are the bytes of a PEM body line.
+const pemBase64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/="
+
+// pemWindow is how far behind a BEGIN line its END line is looked for; an
+// 8192-bit RSA key is about 6 KB.
+const pemWindow = 16 << 10
+
+var (
+	pemBeginRe = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----`)
+	pemEndRe   = regexp.MustCompile(`-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----`)
+	// pemInlineRe is the part of a key body on the line of its BEGIN, with
+	// line breaks written as \n (also escaped twice), as #012 or \012 (syslog)
+	// or as spaces.
+	pemInlineRe = regexp.MustCompile(`^(?:(?:\\+(?:[nrt/]|012)|#012|[ \t])*[A-Za-z0-9+/=]{16,})*(?:\\+[nrt/]|[A-Za-z0-9+/=])*`)
+	// pemRunRe is key body anywhere on a line between BEGIN and END,
+	// pemLastRunRe also the shorter rest at the end of a block. Group 1 is a
+	// line break or colour code before it, which is kept.
+	pemRunRe     = regexp.MustCompile(`(\\+[nrt]|\x1b\[[\d;]*m)?(?:[A-Za-z0-9+/=]|\\+/){40,}`)
+	pemLastRunRe = regexp.MustCompile(`(\\+[nrt]|\x1b\[[\d;]*m)?(?:[A-Za-z0-9+/=]|\\+/){16,}`)
+)
+
+// redactPEM replaces the body of private key blocks, also of those cut short
+// (no END line) and those with a prefix on every line or in quotes. Other text
+// between the lines of a block stays.
+func redactPEM(b []byte) []byte {
+	if !bytes.Contains(b, []byte("PRIVATE KEY-----")) && !bytes.Contains(b, []byte("PRIVATE KEY BLOCK-----")) {
+		return b
+	}
+	var out []byte
+	for {
+		m := pemBeginRe.FindIndex(b)
+		if m == nil {
+			break
+		}
+		out = append(out, b[:m[1]]...)
+		b = b[m[1]:]
+		block := b[:min(len(b), pemWindow)]
+		if next := pemBeginRe.FindIndex(block); next != nil {
+			block = block[:next[0]]
+		}
+		n, tail := 0, -1
+		if end := pemEndRe.FindIndex(block); end != nil && !bytes.ContainsAny(block[:end[0]], "\n\"'") {
+			n = end[0] // the whole block is on one line
+		} else {
+			n = pemInlineRe.FindIndex(b)[1]
+			if end != nil {
+				tail = len(b) - end[0]
+			}
+		}
+		if n > 0 {
+			out = append(out, "[REDACTED]"...)
+			b = b[n:]
+		}
+		out, b = redactPEMLines(out, b, tail)
+	}
+	return append(out, b...)
+}
+
+// redactPEMLines copies the rest of the current line and the key body lines
+// after it from b to out, with the body part redacted, and returns out and
+// what is left of b. It stops at the END line, which starts tail bytes before
+// the end of b, or without one (-1) at the first line that is no key body.
+func redactPEMLines(out, b []byte, tail int) ([]byte, []byte) {
+	inBody := true // the line before was BEGIN or key body
+	red, runRe := []byte("${1}[REDACTED]"), pemRunRe
+	for {
+		nl := bytes.IndexByte(b, '\n')
+		if end := len(b) - tail; tail >= 0 && (nl < 0 || end <= nl) {
+			return append(out, pemLastRunRe.ReplaceAll(b[:end], red)...), b[end:]
+		}
+		if nl < 0 {
+			return out, b
+		}
+		cur := b[:nl+1]
+		if tail >= 0 {
+			cur = runRe.ReplaceAll(cur, red)
+		} else if pemBeginRe.Match(cur) {
+			return out, b // another block on this line
+		}
+		out, b = append(out, cur...), b[nl+1:]
+		line, rest, more := bytes.Cut(b, []byte("\n"))
+		if tail >= 0 && len(b)-tail <= len(line) {
+			continue // the END line
+		}
+		next, _, _ := bytes.Cut(rest, []byte("\n"))
+		text := bytes.TrimRight(line, " \t\r")
+		i := bytes.LastIndexAny(text, " \t") + 1
+		// The last word is key body if it is base64 and either long, on a
+		// line of its own, or the short remainder that ends the block.
+		word := text[i:]
+		if pemBeginRe.Match(line) {
+			return out, b
+		} else if len(word) > 0 && len(bytes.Trim(word, pemBase64)) == 0 &&
+			(len(word) >= 40 || len(word) >= 16 && len(bytes.TrimSpace(text[:i])) == 0 || inBody && (!more || pemEndRe.Match(next))) {
+			out = append(append(out, text[:i]...), "[REDACTED]"...)
+			b = b[len(text):]
+			inBody = true
+		} else if tail < 0 {
+			return out, b
+		} else {
+			runRe = pemRunRe
+			if pemEndRe.Match(next) {
+				runRe = pemLastRunRe
+			}
+			inBody = runRe.Match(line)
+		}
+	}
 }
 
 // valuePatternRes matches credential values by their shape or context, not by
@@ -202,15 +518,20 @@ func redactUnclosedTail(b []byte, re *regexp.Regexp, repl string) []byte {
 //
 //	[1] HTTP Authorization header (also Proxy-Authorization and Go's
 //	    map[Authorization:[...]] form) with the Bearer, Token, Basic,
-//	    Negotiate, NTLM, ApiKey, SSWS or AWS scheme
+//	    Negotiate, NTLM, ApiKey, SSWS, AWS, SRT or Digest scheme, or a long value
 //	[2] CLI flag whose name contains a credential substring (aligned with sensitiveKeyRe):
 //	    --token, --access-token, --refresh-token, --join-secret, --private-key, etc.
 //	    cliFlagRe takes a bare value, cliFlagQuotedRe a quoted one
-//	    (--admin-password 'x', --db-pwd="x", JSON-escaped \"x\").
+//	    (--admin-password 'x', --db-pwd="x", JSON-escaped \"x\"), and
+//	    argvListRe the next element of an argument list.
 //	[3] Weka SRT token: a bare SRT… string of ≥20 chars (download/activation tokens)
 //	[4] KEY=value assignments whose name ends in a credential word (redactAssignments)
 //	[5] HashiCorp Vault tokens (hvs./hvb./hvr.)
 //	[6] positional passwords on the weka CLI (wekaCLIPasswordRe)
+//	[7] user:password@ in a URL, and any user@ in an http(s) URL, where it can
+//	    be a token (ssh://git@host stays)
+//	[8] password options without a telling name of other tools, and passwords
+//	    piped into them (toolPasswordRe, echoPasswordRe)
 //
 // Values are bounded by [^\s"',;]+ rather than \S+ so that structural
 // delimiters (quotes, commas, semicolons) in JSON/YAML context are never
@@ -218,16 +539,22 @@ func redactUnclosedTail(b []byte, re *regexp.Regexp, repl string) []byte {
 // Separators use [ \t] rather than \s so a match never crosses a line break.
 var (
 	authHeaderRe = regexp.MustCompile(
-		`(?i)(Authorization[ \t]*[:=][ \t]*\[?[ \t]*(?:Bearer|Token|Basic|Negotiate|NTLM|ApiKey|SSWS|AWS)[ \t]+"?)[^\s"',;\]]+`)
+		`(?i)(Authorization[ \t]*[:=][ \t]*\[?[ \t]*(?:Bearer|Token|Basic|Negotiate|NTLM|ApiKey|SSWS|AWS|SRT)[ \t]+"?)(?:[^\s"',;\[\]\\]|\\[^\s"])(?:[^\s"',;\]\\]|\\[^\s"])*`)
+	// A long value is taken as a secret with any scheme, or without one.
+	authHeaderLongRe = regexp.MustCompile(
+		`(?i)(Authorization[ \t]*[:=][ \t]*\[?[ \t]*(?:[\w-]+[ \t]+)?"?)(?:[^\s"',;\[\]\\]|\\[^\s"]){20,}`)
+	// The Digest scheme has a list of parameters instead: a="x", b=y.
+	authDigestRe = regexp.MustCompile(
+		`(?i)(Authorization[ \t]*[:=][ \t]*\[?[ \t]*Digest[ \t]+)` + digestParam + `(?:,[ \t]*` + digestParam + `)*`)
 	cliFlagRe = regexp.MustCompile(
-		`(?i)(--[a-z0-9_-]*(?:password|passwd|pwd|pass|token|secret|api[-_]?key|auth|credential|private[-_]?key|access[-_]?key|signing[-_]?key)[a-z0-9_-]*(?:=|[ \t]+))(?:\\[^"]|[^\s"',;\\])[^\s"',;]*`)
+		`(?i)(` + credentialFlag + `(?:=|[ \t]+))(?:\\+[^"\\]|[^\s"',;\\])(?:\\+[^\s"',;\\]|[^\s"',;\\])*`)
 	// The quoted value must end the argument (space, shell separator, comma,
 	// the other quote of an enclosing string, or end of line after the
 	// closing quote), so a flag at the end of a quoted string
 	// ("cmd --join-secret ", next) is not taken as one. Double-quoted values
 	// honour backslash escapes.
 	cliFlagQuotedRe = regexp.MustCompile(
-		`(?i)(--[a-z0-9_-]*(?:password|passwd|pwd|pass|token|secret|api[-_]?key|auth|credential|private[-_]?key|access[-_]?key|signing[-_]?key)[a-z0-9_-]*(?:=|[ \t]+))(?:"(?:[^"\\\n]|\\.)+"|'[^'\n]+'|\\"` + escapedStringBody + `\\")([\s;|&)'",]|$)`)
+		`(?i)(` + credentialFlag + `(?:=|[ \t]+))(?:"(?:[^"\\\n]|\\.)+"|'[^'\n]+'|\\"` + escapedStringBody + `\\")([\s;|&)'",]|$)`)
 	srtTokenRe = regexp.MustCompile(
 		`\bSRT[A-Za-z0-9+/._=-]{20,}`)
 	// [4] NAME=value (shell env, ini, URL query) where NAME ends in a
@@ -244,21 +571,55 @@ var (
 	//     backslash and stops at structural delimiters. redactAssignments
 	//     drops matches that would cross a string boundary.
 	assignmentRe = regexp.MustCompile(
-		`(?i)[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|secret[-_]?id|secret[-_]?key|token|authtok|api[-_]?key|access[-_]?key|private[-_]?key|signing[-_]?key|credential|_pass|_pwd|pgpass)s?(?:\\?["'])?(?:=>[ \t]*|=|[ \t]+=>?[ \t]*)` +
+		`(?i)[A-Za-z0-9_.-]*` + assignmentWords + `s?(?:\\?["'])?(?:=>[ \t]*|=|[ \t]+=>?[ \t]*)` +
 			`(\\"` + escapedStringBody + `\\"|"(?:[^"\\\n]|\\.)+"|'[^'\n]+'|` + bareValue + `)`)
 	// [5] HashiCorp Vault tokens (service, batch, recovery) by shape.
 	vaultTokenRe = regexp.MustCompile(
 		`\bhv[sbr]\.[A-Za-z0-9_-]{20,}`)
 	// [6] built from cliPasswordPositions.
 	wekaCLIPasswordRe = buildWekaCLIPasswordRe()
+	// [7] The password may hold an @, so the last one before the path counts.
+	urlCredentialsRe = regexp.MustCompile(
+		`(?i)(\b[a-z][a-z0-9+.-]*://)[^\s/"'<>\\?#@:]*:[^\s/"'<>\\?#]*@|(\bhttps?://)[^\s/"'<>\\?#]+@`)
 )
 
+// credentialFlag is a long option whose name holds a credential word.
+const credentialFlag = `--[a-z0-9_-]*(?:password|passwd|pwd|pass|token|secret|api[-_]?key|auth|credential|private[-_]?key|access[-_]?key|signing[-_]?key|role[-_]?id)[a-z0-9_-]*`
+
+// assignmentWords are the words at the end of a variable's name that make its
+// value a secret (DB_PASSWORD, but not DB_PASSWORD_FILE).
+const assignmentWords = `(?:password|passwd|passphrase|secret|secret[-_]?id|secret[-_]?key|token|authtok|api[-_]?key|access[-_]?key|private[-_]?key|signing[-_]?key|credential|_pass|_pwd|pgpass|sshpass|` + secretNameEnds + `)`
+
+const digestParam = `[\w-]+=(?:\\?"(?:[^"\\\n]|\\[^"\n])*(?:\\?")?|[^\s"',;\\\]]*)`
+
+func redactAuthHeaders(b []byte) []byte {
+	b = authHeaderRe.ReplaceAll(b, []byte("${1}[REDACTED]"))
+	b = authDigestRe.ReplaceAll(b, []byte("${1}[REDACTED]"))
+	return authHeaderLongRe.ReplaceAll(b, []byte("${1}[REDACTED]"))
+}
+
+// argvListRe is a credential flag and its value as two elements of a quoted
+// argument list on one line: ["--token", "x"], ['--token', 'x'], and the
+// former inside a JSON string. The value may not be another long option.
+var argvListRe = regexp.MustCompile(
+	`(?i)(\\?["']` + credentialFlag + `\\?["'][ \t]*,[ \t]*)` +
+		`(?:(")-?(?:[^"\\\n-]|\\.)(?:[^"\\\n]|\\.)*"|(')-?[^'\n-][^'\n]*'|(\\")-?[^"\\\n-]` + escapedStringBody + `\\")([\s)\]},'"\\]|$)`)
+
+func redactArgvLists(line []byte) []byte {
+	return argvListRe.ReplaceAllFunc(line, func(m []byte) []byte {
+		if bytes.HasPrefix(bytes.TrimLeft(m, `\"'`), []byte("--no-")) {
+			return m // takes no value
+		}
+		return argvListRe.ReplaceAll(m, []byte("${1}${2}${3}${4}[REDACTED]${2}${3}${4}${5}"))
+	})
+}
+
 // Building blocks for wekaCLIPasswordRe: zero or more options (the weka CLI's
-// valueless flags first, as defined in the CLI's common parameters plus
-// --debug/--no-restart, then options that take a value) and one positional
+// valueless flags first, as defined in the CLI's common parameters plus those
+// of the listed commands, then options that take a value) and one positional
 // (non-option) argument. Same-line only.
 const (
-	cliOpts       = `(?:[ \t]+(?:--(?:debug|force|json|no-restart|help|verbose|raw-units|utc|no-header|confirmation|without-agent|purge)|(?-i:-[hJRUfv]))\b|[ \t]+--?[A-Za-z][\w-]*(?:=\S*|[ \t]+[^\s-]\S*))*`
+	cliOpts       = `(?:[ \t]+(?:--(?:debug|force|json|no-restart|help|verbose|raw-units|utc|no-header|confirmation|without-agent|purge|restart|pack)|(?-i:-[hJRUfv]))\b|[ \t]+--?[A-Za-z][\w-]*(?:=\S*|[ \t]+[^\s-]\S*))*`
 	cliPositional = `[ \t]+[^\s-]\S*`
 )
 
@@ -306,6 +667,10 @@ var cliPasswordPositions = []struct {
 	{"local resources join-token", 1},
 	{"cluster license payg", 2},
 	{"s3 bucket migrate attach", 4},
+	{"nfs kerberos registration setup-ad", 3},
+	{"debug smb user", 2},
+	{"driver sign", 3},
+	{"cloud update", 4},
 }
 
 // buildWekaCLIPasswordRe builds one regexp for all cliPasswordPositions:
@@ -326,7 +691,153 @@ func buildWekaCLIPasswordRe() *regexp.Regexp {
 		alts = append(alts, alt)
 	}
 	return regexp.MustCompile(`(?i)(\bweka` + cliOpts + `[ \t]+(?:` + strings.Join(alts, "|") + `)[ \t]+)` +
-		`(?:"[^"\n]*"|'[^'\n]*'|[^\s"'-][^\s"']*)`)
+		`(?:"[^"\n]*"|'[^'\n]*'|\\"` + escapedStringBody + `\\"|\\+"[^"\\\n]*\\+"|(?:[^\s"'\\-]|\\+[^\s"'\\])(?:[^\s"'\\]|\\+[^\s"'\\])*)`)
+}
+
+// toolPasswordRe matches the password options of other command-line tools,
+// which have no name to go by (sshpass -p x, curl -u user:x). Group 1 is
+// everything before the value, 2 to 4 its quote, 5 what follows the quote.
+// echoPasswordRe is a password piped into a tool (echo user:x | chpasswd).
+// redactToolPasswords runs them only on lines that name one of the tools.
+var (
+	toolPasswordRe = regexp.MustCompile(`(\b(?:` + strings.Join([]string{
+		// Not the options of the command that sshpass runs (ssh -p 22).
+		`sshpass(?:\\?["'],[ \t]*|(?:[ \t]+-(?:v|P[ \t]*\S+))*[ \t]+)` + toolFlag(`-p`),
+		`pcs` + toolArgs + toolFlag(`-p`),
+		`ldap[a-z]+` + toolArgs + toolFlag(`-w`),
+		`ipmitool` + toolArgs + toolFlag(`-P`),
+		`ipmitool` + toolArgs + `user[ \t]+set[ \t]+password[ \t]+\w+[ \t]+`,
+		`curl` + toolArgs + toolFlag(`-[A-Za-z]*[uU]\b|--(?:proxy-)?user\b|-[uU]`),
+		`(?:net[ \t]+ads|smbclient)` + toolArgs + toolFlag(`-U`),
+		`(?:mysql[a-z]*|mariadb[a-z-]*)` + toolArgs + toolFlag(`-p`),
+		`aws` + toolArgs + `configure[ \t]+set[ \t]+[\w.-]*(?:secret_access_key|session_token)[ \t]+`,
+	}, "|") + `))` +
+		`(?:(?:(")(?:[^"\\\n]|\\.)+"|(')[^'\n]+'|(\\")` + escapedStringBody + `\\")([\s;|&)\]},'"\\]|$)` +
+		`|["'][^\s"',:;\])}][^"'\n]*$` + // cut before the closing quote
+		// A bare word, which may go on with a quoted part (user:'x').
+		`|[^\s"'\\;|&<>()-](?:[^\s"'\\]|\\[^\s"']|"[^\s"',:;\])}][^"\n]*"|'[^\s"',:;\])}][^'\n]*'|\\"[^\s"',:;\])}\\][^"\\\n]*\\")*)`)
+	echoPasswordRe = regexp.MustCompile(
+		`(\b(?:echo|printf)[ \t]+(?:-[a-zA-Z]+[ \t]+)?)(?:"[^"\n]*"|'[^'\n]*'|` + echoText + `)` + echoText + `*?([ \t]*\|[ \t]*(?:(?:` + sudoCmd + `[ \t]+)?` + toolDir + `(?:chpasswd|passwd|adcli|kinit)\b|` + sudoCmd + `[ \t]+-[A-Za-z]*S\b|[^|\n]*--password-stdin))`)
+)
+
+// echoText is a part of what echo prints. It does not run on into the next
+// command, the next line of a script or, in JSON, the next string.
+const echoText = `(?:"[^\s"',:}\]][^"\n]*"|'[^\s"',:}\]][^'\n]*'|[^|;"'\\\n]|\\[^n\n])`
+
+const (
+	toolDir = `(?:/[\w./-]*/)?`
+	sudoCmd = toolDir + `sudo(?:[ \t]+(?:-[ugpU][ \t]+\S+|-\S+))*?`
+)
+
+// toolArgs is what may stand between a tool's name and one of its options:
+// other arguments of the same command. A shell separator ends it, unless it is
+// inside an argument (http://h/?a=1&b=2). The name may be quoted, as in an
+// argument list ['curl', '-u', 'x'].
+const toolArgs = `(?:\\?["'],[ \t]*|[ \t]+)(?:(?:"[^"\n]*"|'[^'\n]*'|[^\s;|&](?:[;|&]+[^\s;|&]+)+|[^\n;|&])*?(?:[ \t]|["'],))??`
+
+// toolFlag is an option with its value right behind it, after spaces, or as
+// the next element of an argument list.
+func toolFlag(flag string) string {
+	return `(?:(?:` + flag + `)[ \t]*|\\?["'](?:` + flag + `)\\?["'],[ \t]*)`
+}
+
+// toolHints: a line can match toolPasswordRe or echoPasswordRe only if it has
+// the first word of a row and one of the others.
+var toolHints = [][][]byte{
+	{[]byte("-p"), []byte("sshpass"), []byte("pcs"), []byte("ipmitool"), []byte("mysql"), []byte("mariadb")},
+	{[]byte("-w"), []byte("ldap")},
+	{[]byte("-u"), []byte("ads"), []byte("smbclient")},
+	{[]byte("curl"), []byte("-")},
+	{[]byte("configure"), []byte("aws")},
+	{[]byte("password"), []byte("ipmitool")},
+	{[]byte("|"), []byte("echo"), []byte("printf")},
+}
+
+func mayHoldToolPassword(lower []byte) bool {
+	for _, row := range toolHints {
+		if !bytes.Contains(lower, row[0]) {
+			continue
+		}
+		for _, w := range row[1:] {
+			if bytes.Contains(lower, w) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func redactToolPasswords(line []byte) []byte {
+	line = toolPasswordRe.ReplaceAll(line, []byte("${1}${2}${3}${4}[REDACTED]${2}${3}${4}${5}"))
+	return echoPasswordRe.ReplaceAll(line, []byte("${1}[REDACTED]${2}"))
+}
+
+// auditCommandRe matches the audit records that hold a command line, as
+// written by auditd, the journal and the kernel (1309 is EXECVE, 1327
+// PROCTITLE, 1123 USER_CMD). SYSCALL records also have a0= to a3=, but those
+// are register values.
+var auditCommandRe = regexp.MustCompile(
+	`\btype=(?:EXECVE|PROCTITLE|USER_CMD|1309|1327|1123) (?:msg=)?audit\(|\baudit(?:\[\d+\])?: (?:EXECVE|PROCTITLE|USER_CMD) `)
+
+// auditArgRe is one argument of an EXECVE record or the command of the other
+// two: in quotes (escaped in a JSON string), or in hex when it holds a space,
+// a quote or a control character. A long argument is written in parts
+// (a1[0]=, a1[1]=).
+var auditArgRe = regexp.MustCompile(`\b(a\d+(?:\[\d+\])?|proctitle|cmd)=(\\?"[^"]*"?|[0-9A-Fa-f]+)`)
+
+func mayHoldAuditCommand(lower []byte) bool {
+	return bytes.Contains(lower, []byte("audit")) &&
+		(bytes.Contains(lower, []byte("execve")) || bytes.Contains(lower, []byte("proctitle")) ||
+			bytes.Contains(lower, []byte("user_cmd")) || bytes.Contains(lower, []byte("type=1")))
+}
+
+// redactAuditLine replaces the arguments in an audit record, except the
+// program name a0, if the decoded command line holds a secret. They are also
+// replaced when that cannot be told: in a record with an argument in parts,
+// and in one that only continues the argument list of the record before it.
+// Other records are returned unchanged.
+func redactAuditLine(line []byte) []byte {
+	if !auditCommandRe.Match(line) {
+		return line
+	}
+	ms := auditArgRe.FindAllSubmatchIndex(line, -1)
+	var args []string
+	hide := false
+	for i, m := range ms {
+		name, v := string(line[m[2]:m[3]]), line[m[4]:m[5]]
+		if strings.HasSuffix(name, "]") || i == 0 && name[0] == 'a' && name != "a0" {
+			hide = true
+		}
+		if v[0] == '"' || v[0] == '\\' {
+			args = append(args, strings.Trim(string(v), `\"`))
+		} else {
+			text := make([]byte, len(v)/2)
+			n, _ := hex.Decode(text, v) // what comes before an error counts
+			args = append(args, strings.Split(string(text[:n]), "\x00")...)
+		}
+	}
+	text := strings.Join(args, " ")
+	for i, a := range args {
+		hide = hide || i < len(args)-1 && endsWithBareCredentialFlag([]byte(a))
+		// Quoted, so that a separator in an argument does not end the command.
+		if strings.ContainsAny(a, " \n;|&") {
+			args[i] = `"` + strings.NewReplacer(`"`, "'", "\n", " ").Replace(a) + `"`
+		}
+	}
+	if !hide && redactText(text) == text {
+		if text = strings.Join(args, " "); redactText(text) == text {
+			return line
+		}
+	}
+	var out []byte
+	last := 0
+	for _, m := range ms {
+		if string(line[m[2]:m[3]]) != "a0" {
+			out = append(append(out, line[last:m[4]]...), "[REDACTED]"...)
+			last = m[5]
+		}
+	}
+	return append(out, line[last:]...)
 }
 
 // redactAssignments applies assignmentRe, skipping only matches whose quoted
@@ -399,17 +910,20 @@ func skipAssignmentValue(b []byte, nameStart, vs, ve int) bool {
 
 // redactSensitiveValues applies value-shape redaction that the key-name passes
 // miss: HTTP Authorization headers, CLI flag values, bare Weka SRT and Vault
-// tokens, NAME=value assignments and positional weka CLI passwords.
+// tokens, NAME=value assignments, positional weka CLI passwords, URL logins
+// and the password options of other tools.
 // Safe to run on arbitrary text — content without matches is returned unchanged.
 func redactSensitiveValues(b []byte) []byte {
-	b = authHeaderRe.ReplaceAll(b, []byte("${1}[REDACTED]"))
+	b = redactAuthHeaders(b)
 	b = cliFlagRe.ReplaceAll(b, []byte("${1}[REDACTED]"))
 	b = cliFlagQuotedRe.ReplaceAll(b, []byte("${1}[REDACTED]${2}"))
+	b = redactArgvLists(b)
 	b = srtTokenRe.ReplaceAll(b, []byte("[REDACTED]"))
 	b = redactAssignments(b)
 	b = vaultTokenRe.ReplaceAll(b, []byte("[REDACTED]"))
 	b = wekaCLIPasswordRe.ReplaceAll(b, []byte("${1}[REDACTED]"))
-	return b
+	b = urlCredentialsRe.ReplaceAll(b, []byte("${1}${2}[REDACTED]@"))
+	return redactToolPasswords(b)
 }
 
 // credentialHints are lowercase substrings at least one of which appears in
@@ -417,13 +931,14 @@ func redactSensitiveValues(b []byte) []byte {
 // lines) skip all regular expressions.
 var credentialHints = [][]byte{
 	[]byte("pass"), []byte("pwd"), []byte("token"), []byte("secret"), []byte("key"),
-	[]byte("auth"), []byte("credential"), []byte("srt"), []byte("hvs."), []byte("hvb."), []byte("hvr."),
+	[]byte("auth"), []byte("credential"), []byte("role"), []byte("srt"), []byte("hvs."), []byte("hvb."), []byte("hvr."),
 }
 
 // cliPasswordHints: a line can hold a positional weka CLI password only if it
 // has "weka" and one of these subcommand words.
 var cliPasswordHints = [][]byte{
 	[]byte("login"), []byte("passwd"), []byte("add"), []byte("create"), []byte("setup"), []byte("domain"), []byte("payg"), []byte("attach"),
+	[]byte("smb"), []byte("sign"), []byte("cloud"),
 }
 
 // lineMayHoldSecret is the cheap prefilter for redactLine; lower is the line
@@ -441,17 +956,22 @@ func lineMayHoldSecret(lower []byte) bool {
 			}
 		}
 	}
-	return false
+	return mayHoldURLCredentials(lower) || mayHoldToolPassword(lower) || mayHoldAuditCommand(lower)
+}
+
+func mayHoldURLCredentials(line []byte) bool {
+	return bytes.IndexByte(line, '@') >= 0 && bytes.Contains(line, []byte("://"))
 }
 
 // keyWordsBeforeColon and keyWordsBeforeEquals are the lowercase words that
 // sensitiveKeyRe must see right before ":" and assignmentRe right before "="
 // (spaces/tabs allowed in between), each also with a trailing "s" because
-// both regexes accept the plural. wordBefore uses them as a fast exact
-// prefilter, so the regexes only run on lines that can match.
+// both regexes accept the plural. wordBefore uses them as a fast prefilter,
+// so the regexes only run on lines that can match ("key" stands for every
+// name that ends in it).
 var (
-	keyWordsBeforeColon  = splitWords("password passwd passphrase pwd pass token secret secret_id secret-id secretid secret_key secret-key secretkey api_key api-key apikey auth authtok credential private_key private-key privatekey access_key access-key accesskey signing_key signing-key signingkey")
-	keyWordsBeforeEquals = splitWords("password passwd passphrase secret secret_id secret-id secretid secret_key secret-key secretkey token authtok api_key api-key apikey access_key access-key accesskey private_key private-key privatekey signing_key signing-key signingkey credential _pass _pwd pgpass")
+	keyWordsBeforeColon  = splitWords("password passwd passphrase pwd pass token secret secret_id secret-id secretid role_id role-id roleid auth authtok credential key")
+	keyWordsBeforeEquals = splitWords("password passwd passphrase secret secret_id secret-id secretid role_id role-id roleid token authtok credential _pass _pwd pgpass sshpass key")
 )
 
 // splitWords returns the words of s, each also with a trailing "s".
@@ -493,51 +1013,71 @@ func wordBefore(lower []byte, sep byte, words [][]byte, skipQuote bool) bool {
 }
 
 // quotedKeyWords holds a lowercase literal from every credential word of the
-// quoted-key patterns ("key" covers api_key, private-key, access_key, ...).
+// quoted-key patterns ("key" covers api_key, private-key, access_key, ...,
+// "role" role_id).
 var quotedKeyWords = [][]byte{
-	[]byte("pass"), []byte("pwd"), []byte("token"), []byte("secret"), []byte("auth"), []byte("credential"), []byte("key"),
+	[]byte("pass"), []byte("pwd"), []byte("token"), []byte("secret"), []byte("auth"), []byte("credential"), []byte("key"), []byte("role"),
 }
 
-// hasQuotedCredentialKey is the exact prefilter for the quoted-key patterns:
+// hasQuotedCredentialKey is the prefilter for the quoted-key patterns:
 // jsonSensitiveValueRe, jsonUnclosedValueRe and the array patterns take the
-// double quote as quote, jsonSingleQuotedValueRe the single quote. lower
-// (ASCII-lowercased) must hold a key of [\w.-] bytes between two quote
-// characters that contains a credential word and is followed, after optional
-// whitespace, by a colon. Content with foldsToASCII letters must skip it.
-func hasQuotedCredentialKey(lower []byte, quote byte) bool {
+// double quote as quote, jsonSingleQuotedValueRe the single quote. b must hold
+// a jsonKeyName between two quote characters, followed, after optional
+// whitespace, by a colon.
+func hasQuotedCredentialKey(b []byte, quote byte) bool {
 	off := 0
 	for {
-		i := bytes.IndexByte(lower[off:], ':')
+		i := bytes.IndexByte(b[off:], ':')
 		if i < 0 {
 			return false
 		}
-		j := off + i
-		off = j + 1
-		for j > 0 && isRegexpSpace(lower[j-1]) {
-			j--
-		}
-		if j == 0 || lower[j-1] != quote {
-			continue
-		}
-		end := j - 1
-		s := end
-		for s > 0 && isKeyByte(lower[s-1]) {
-			s--
-		}
-		if s == 0 || lower[s-1] != quote {
-			continue
-		}
-		for _, w := range quotedKeyWords {
-			if bytes.Contains(lower[s:end], w) {
-				return true
-			}
+		off += i + 1
+		if name := quotedKeyBefore(b, off-1, quote); hasCredentialHint(name) && credentialNameRe.Match(name) {
+			return true
 		}
 	}
 }
 
-// isKeyByte reports whether c is in [\w.-] (lowercase input).
+// quotedKeyBefore returns the key name in quotes that ends right before the
+// colon at b[colon], after optional whitespace, or nil.
+func quotedKeyBefore(b []byte, colon int, quote byte) []byte {
+	end := colon
+	for end > 0 && isRegexpSpace(b[end-1]) {
+		end--
+	}
+	if end == 0 || b[end-1] != quote {
+		return nil
+	}
+	end--
+	start := end
+	for start > 0 && isKeyByte(b[start-1]) {
+		start--
+	}
+	if start == 0 || b[start-1] != quote {
+		return nil
+	}
+	return b[start:end]
+}
+
+// hasCredentialHint reports whether a key name can match one of the name
+// patterns: it holds one of quotedKeyWords, or a non-ASCII letter that may
+// fold to a letter of one (foldsToASCII).
+func hasCredentialHint(name []byte) bool {
+	if len(name) == 0 {
+		return false
+	}
+	lower := asciiLower(name)
+	for _, w := range quotedKeyWords {
+		if bytes.Contains(lower, w) {
+			return true
+		}
+	}
+	return foldsToASCII(name)
+}
+
+// isKeyByte reports whether c is in [\w.-] or part of a non-ASCII letter.
 func isKeyByte(c byte) bool {
-	return 'a' <= c && c <= 'z' || '0' <= c && c <= '9' || c == '_' || c == '.' || c == '-'
+	return 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || '0' <= c && c <= '9' || c == '_' || c == '.' || c == '-' || c >= 0x80
 }
 
 // isRegexpSpace reports whether c is in RE2's \s class ([\t\n\f\r ]).
@@ -566,9 +1106,9 @@ func asciiLower(b []byte) []byte {
 	return out
 }
 
-// redactLine applies the per-line passes: the YAML/text key pass (not for
-// JSON documents, where it would cut structure), the quoted-key passes
-// (JSON, Python dict and escaped JSON inside text) and the value passes.
+// redactLine applies the per-line passes: audit records, the YAML/text key
+// pass (not for JSON documents, where it would cut structure), the quoted-key
+// passes (JSON, Python dict and escaped JSON inside text) and the value passes.
 // Each pattern runs only if the line has the literal it cannot match without
 // (lower is the original line with ASCII letters lowercased); the result is
 // the same as running redactSensitiveValues and the key passes on every line.
@@ -576,11 +1116,19 @@ func asciiLower(b []byte) []byte {
 func redactLine(line, lower []byte, isJSONDoc, filtered bool) []byte {
 	has := func(s string) bool { return !filtered || bytes.Contains(lower, []byte(s)) }
 	hasByte := func(c byte) bool { return !filtered || bytes.IndexByte(lower, c) >= 0 }
+	if !filtered || mayHoldAuditCommand(lower) {
+		line = redactAuditLine(line)
+	}
 	if !isJSONDoc && (!filtered || wordBefore(lower, ':', keyWordsBeforeColon, false)) {
 		line = redactSensitiveYAMLLine(line)
 	}
 	if !filtered || hasQuotedCredentialKey(lower, '"') {
+		// The unclosed patterns run first: a closed-pattern match on a cut
+		// value (taking an escaped quote as the end) would hide the rest.
+		line = redactUnclosedTail(line, jsonUnclosedArrayRe, `["[REDACTED]"`)
+		line = redactUnclosedTail(line, jsonUnclosedValueRe, `"[REDACTED]`)
 		line = jsonSensitiveValueRe.ReplaceAll(line, []byte(`$1"[REDACTED]"`))
+		line = jsonSensitiveArrayRe.ReplaceAll(line, []byte(`$1["[REDACTED]"]`))
 	}
 	if has(`\"`) && hasByte(':') {
 		line = jsonEscapedValueRe.ReplaceAll(line, []byte(`${1}[REDACTED]${2}`))
@@ -589,11 +1137,12 @@ func redactLine(line, lower []byte, isJSONDoc, filtered bool) []byte {
 		line = jsonSingleQuotedValueRe.ReplaceAll(line, []byte(`$1'[REDACTED]'`))
 	}
 	if has("authorization") {
-		line = authHeaderRe.ReplaceAll(line, []byte("${1}[REDACTED]"))
+		line = redactAuthHeaders(line)
 	}
 	if has("--") {
 		line = cliFlagRe.ReplaceAll(line, []byte("${1}[REDACTED]"))
 		line = cliFlagQuotedRe.ReplaceAll(line, []byte("${1}[REDACTED]${2}"))
+		line = redactArgvLists(line)
 	}
 	if has("srt") {
 		line = srtTokenRe.ReplaceAll(line, []byte("[REDACTED]"))
@@ -606,6 +1155,12 @@ func redactLine(line, lower []byte, isJSONDoc, filtered bool) []byte {
 	}
 	if has("weka") {
 		line = wekaCLIPasswordRe.ReplaceAll(line, []byte("${1}[REDACTED]"))
+	}
+	if !filtered || mayHoldURLCredentials(line) {
+		line = urlCredentialsRe.ReplaceAll(line, []byte("${1}${2}[REDACTED]@"))
+	}
+	if !filtered || mayHoldToolPassword(lower) {
+		line = redactToolPasswords(line)
 	}
 	return line
 }
@@ -625,22 +1180,33 @@ func isJSONDocument(b []byte) bool {
 	return looksLikeJSON(b) && json.Valid(bytes.TrimLeft(b, " \t\r\n"))
 }
 
-// redactSensitive redacts credentials in collected text. Content that starts
-// with { or [ after whitespace first gets the whole-document JSON pass, the
-// only pass that redacts multi-line arrays (join_secret); it runs whether or
-// not the content parses, so JSON cut short (also inside such an array) or
-// followed by a trailer line is covered too. Then every line
-// that contains a credential hint gets redactLine (without the line-based key
-// pass for a valid JSON document); other lines are copied unchanged, which
-// keeps this fast on large logs. Safe to call on arbitrary command output —
-// content without sensitive keys is returned unchanged.
-func redactSensitive(b []byte) []byte {
+// redactSensitive redacts credentials in collected text. Three passes work
+// across lines: private key blocks, whole JSON values (join_secret is a
+// multi-line array) and name/value pairs. Then every line that contains a
+// credential hint gets redactLine (without the line-based key pass for a valid
+// JSON document); other lines are copied unchanged, which keeps this fast on
+// large logs. Safe to call on arbitrary command output: content without
+// sensitive keys is returned unchanged.
+func redactSensitive(b []byte) []byte { return guardRedaction(b, redactAll) }
+
+// guardRedaction returns redact(b), or a note in place of the content if
+// redact panics: one odd file must not end the whole collection, and its text
+// must not be stored as it is.
+func guardRedaction(b []byte, redact func([]byte) []byte) (out []byte) {
+	defer func() {
+		if r := recover(); r != nil {
+			out = []byte(fmt.Sprintf("[left out: %d bytes, the redaction failed: %v]\n", len(b), r))
+			fmt.Fprintf(os.Stderr, "[WARN]  %s", out)
+			fmt.Fprintf(debugLog, "[WARN]  %s", out)
+		}
+	}()
+	return redact(b)
+}
+
+func redactAll(b []byte) []byte {
 	isJSONDoc := isJSONDocument(b)
+	b = redactNameValuePairs(redactSensitiveJSON(redactPEM(b)))
 	lower := asciiLower(b)
-	if looksLikeJSON(b) && (foldsToASCII(b) || hasQuotedCredentialKey(lower, '"')) {
-		b = redactSensitiveJSON(b)
-		lower = asciiLower(b)
-	}
 	out := make([]byte, 0, len(b)) // grows by append when a line gets longer
 	start := 0
 	for {
@@ -667,22 +1233,30 @@ func redactSensitive(b []byte) []byte {
 	return redactSplitFlagValues(out)
 }
 
+// redactText is redactSensitive for a string.
+func redactText(s string) string { return string(redactSensitive([]byte(s))) }
+
 // bareCredentialFlagRe is a credential-named flag token with no value.
 var bareCredentialFlagRe = regexp.MustCompile(
-	`(?i)^--[a-z0-9_-]*(?:password|passwd|pwd|pass|token|secret|api[-_]?key|auth|credential|private[-_]?key|access[-_]?key|signing[-_]?key)[a-z0-9_-]*$`)
+	`(?i)^` + credentialFlag + `$`)
+
+// quotedElementRe is a line that holds one quoted element of an argument
+// list: "x", in JSON, - "x" in YAML. Group 1 is what stands before it, 2 the
+// element.
+var quotedElementRe = regexp.MustCompile(`^([ \t]*(?:- +)?["'])(.*?)["']?,?[ \t\r]*$`)
 
 // redactSplitFlagValues handles argv printed one element per line, as in
-// kubectl describe Args/Command: a line whose last token is a credential flag
-// without a value ("--api-token") has the next line, which holds the whole
-// value (spaces and quotes included), redacted unless it is another option.
-// All other patterns stay on one line.
+// kubectl describe Args/Command and in JSON and YAML lists: a line whose last
+// token is a credential flag without a value ("--api-token") has the next
+// line, which holds the whole value (spaces and quotes included), redacted
+// unless it is another option. All other patterns stay on one line.
 func redactSplitFlagValues(b []byte) []byte {
 	if !bytes.Contains(b, []byte("--")) {
 		return b
 	}
 	var out []byte
 	last, start := 0, 0 // b[last:] not yet copied to out
-	prevFlag := false
+	var flagLine []byte // the line before, if it ends in such a flag
 	for {
 		end := bytes.IndexByte(b[start:], '\n')
 		if end < 0 {
@@ -691,14 +1265,17 @@ func redactSplitFlagValues(b []byte) []byte {
 			end += start
 		}
 		line := b[start:end]
-		if prevFlag {
-			if red, ok := redactArgValue(line); ok {
+		if flagLine != nil {
+			if red, ok := redactArgValue(flagLine, line); ok {
 				out = append(out, b[last:start]...)
 				out = append(out, red...)
 				last = end
 			}
 		}
-		prevFlag = endsWithBareCredentialFlag(line)
+		flagLine = nil
+		if endsWithBareCredentialFlag(line) {
+			flagLine = line
+		}
 		if end == len(b) {
 			break
 		}
@@ -710,23 +1287,46 @@ func redactSplitFlagValues(b []byte) []byte {
 	return append(out, b[last:]...)
 }
 
+// endsWithBareCredentialFlag reports whether the last token of line, or the
+// quoted list element on it, is a credential flag still waiting for its
+// value. A --no-... flag takes none.
 func endsWithBareCredentialFlag(line []byte) bool {
 	t := bytes.TrimRight(line, " \t\r")
 	tok := t[bytes.LastIndexAny(t, " \t")+1:]
-	return len(tok) > 2 && tok[0] == '-' && tok[1] == '-' && bareCredentialFlagRe.Match(tok)
+	if before := bytes.TrimSpace(t[:len(t)-len(tok)]); len(before) == 0 || string(before) == "-" {
+		tok = bytes.Trim(tok, `"',`)
+	}
+	return bytes.HasPrefix(tok, []byte("--")) && !bytes.HasPrefix(tok, []byte("--no-")) && bareCredentialFlagRe.Match(tok)
 }
 
 // redactArgValue replaces the value on line (everything after the indent,
 // up to trailing whitespace) with [REDACTED] unless the line is empty, an
 // option (-x/--x) or already redacted. An argv element printed on its own
-// line can hold spaces and quotes, so the whole line is the value.
-func redactArgValue(line []byte) ([]byte, bool) {
-	i := 0
-	for i < len(line) && (line[i] == ' ' || line[i] == '\t') {
-		i++
-	}
+// line can hold spaces and quotes, so the whole line is the value. If the
+// flag before it is an element of a JSON or YAML list, so must the value be.
+func redactArgValue(flagLine, line []byte) ([]byte, bool) {
+	i := len(line) - len(bytes.TrimLeft(line, " \t"))
 	j := len(bytes.TrimRight(line, " \t\r"))
-	if j <= i || line[i] == '-' || bytes.HasPrefix(line[i:], []byte("[REDACTED]")) {
+	flag := bytes.TrimSpace(flagLine)
+	elem, item := bytes.CutPrefix(flag, []byte("- "))
+	whole := !bytes.ContainsAny(bytes.TrimSpace(elem), " \t") // the line is just the flag
+	item = item && whole
+	if item {
+		if !bytes.HasPrefix(line[i:], []byte("- ")) {
+			return line, false
+		}
+		i += 2
+	}
+	option := []byte("-")
+	if item || whole && (flag[0] == '"' || flag[0] == '\'') {
+		if m := quotedElementRe.FindSubmatchIndex(line); m != nil {
+			i, j = m[4], m[5]
+			option = []byte("--")
+		} else if !item {
+			return line, false
+		}
+	}
+	if j <= i || bytes.HasPrefix(line[i:], option) || bytes.HasPrefix(line[i:], []byte("[REDACTED]")) {
 		return line, false
 	}
 	out := append(append(append([]byte{}, line[:i]...), "[REDACTED]"...), line[j:]...)
@@ -1238,7 +1838,18 @@ func (a *anonymizer) writeKey(path string) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, data, 0600)
+	f, err := createPrivate(path)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(data)
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if fi, statErr := os.Stat(path); err != nil && statErr == nil && fi.Mode().IsRegular() {
+		os.Remove(path) // a cut mapping is of no use
+	}
+	return err
 }
 
 // globalAnonymizer is the run-scoped anonymizer applied at every archive write
@@ -1280,8 +1891,19 @@ func buildAnonymizer(enabled bool) *anonymizer {
 		return a
 	}
 
+	query := func(args string) ([]byte, error) {
+		if wekaLoginMissing() {
+			return nil, errors.New(skipNoLogin)
+		}
+		res, out := runCommand(CommandSpec{Name: "anonymizer", Cmd: "weka " + args}, wekaQueryTimeout)
+		if res.Error != "" {
+			return nil, errors.New(truncateCmdError(res.Error))
+		}
+		return out, nil
+	}
+
 	// Cluster name + GUID from `weka status -J`.
-	if out, err := exec.Command("weka", "status", "-J").Output(); err == nil {
+	if out, err := query("status -J"); err == nil {
 		var s struct {
 			Name string `json:"name"`
 			GUID string `json:"guid"`
@@ -1302,7 +1924,7 @@ func buildAnonymizer(enabled bool) *anonymizer {
 	// would leave non-leader nodes (e.g. cst5 when not in quorum, client nodes)
 	// unregistered — causing their hostnames to leak through unanonymized.
 	containerHostnames := 0
-	if out, err := exec.Command("weka", "cluster", "container", "-J").Output(); err == nil {
+	if out, err := query("cluster container -J"); err == nil {
 		var containers []struct {
 			Hostname string   `json:"hostname"`
 			HostIP   string   `json:"host_ip"`
@@ -1348,7 +1970,7 @@ func buildAnonymizer(enabled bool) *anonymizer {
 	// not return an ad_domain — keeps coverage on AD-joined nodes even if
 	// the SMB-W cluster isn't queryable from the orchestrator.
 	adDomain := ""
-	if out, err := exec.Command("weka", "smb", "cluster", "info", "-J").Output(); err == nil {
+	if out, err := query("smb cluster info -J"); err == nil {
 		var s struct {
 			AdConf struct {
 				Domain        string `json:"domain"`
@@ -1379,7 +2001,7 @@ func buildAnonymizer(enabled bool) *anonymizer {
 	// Filesystem names from `weka fs -J`. Customer-named filesystems (e.g.
 	// "production_data", "research") are masked to fs-N placeholders.
 	fsCount := 0
-	if out, err := exec.Command("weka", "fs", "-J").Output(); err == nil {
+	if out, err := query("fs -J"); err == nil {
 		var fsList []struct {
 			Name string `json:"name"`
 		}
@@ -1399,7 +2021,7 @@ func buildAnonymizer(enabled bool) *anonymizer {
 	// user-N placeholders alongside the AD admin (if any). Universal account
 	// names (root, administrator, etc.) pass through unchanged.
 	s3UserCount := 0
-	if out, err := exec.Command("weka", "s3", "service-account", "list", "-J").Output(); err == nil {
+	if out, err := query("s3 service-account list -J"); err == nil {
 		var accounts []struct {
 			Name string `json:"name"`
 		}
@@ -1702,7 +2324,7 @@ type CommandSpec struct {
 	Fatal        bool   // if true, collection fails if this command fails; default non-fatal
 	NodeLocal    bool   // if true, output varies per node (weka local *); otherwise cluster-wide
 	NodeOptional bool   // if true, failure is expected on some nodes/distros — logged at verbose only, not WARN
-	LocalOnly    bool   // if true, run even when cluster auth is unavailable (weka local commands only)
+	LocalOnly    bool   // if true, needs only the local agent: runs also without a login and when WEKA is down
 	// MinTimeout raises the per-command timeout for this command (for slow
 	// commands such as weka events with a large --num-results).
 	MinTimeout time.Duration
@@ -1712,7 +2334,7 @@ type CommandSpec struct {
 // These are always included in every profile.
 var defaultCommands = []CommandSpec{
 	// ── identity & status ──────────────────────────────────────────
-	{Name: "weka_version", Cmd: "weka version"},
+	{Name: "weka_version", Cmd: "weka version", LocalOnly: true},
 	{Name: "weka_status", Cmd: "weka status"},
 	{Name: "weka_status_rebuild", Cmd: "weka status rebuild"},
 	{Name: "weka_alerts", Cmd: "weka alerts"},
@@ -1730,7 +2352,6 @@ var defaultCommands = []CommandSpec{
 	{Name: "weka_cluster_bucket", Cmd: "weka cluster bucket -v"},
 	{Name: "weka_cluster_failure_domain", Cmd: "weka cluster failure-domain"},
 	{Name: "weka_cluster_task", Cmd: "weka cluster task"},
-	{Name: "weka_cluster_resources", Cmd: "weka cluster container resources 0"},
 	// ── filesystems & snapshots ────────────────────────────────────
 	{Name: "weka_fs", Cmd: "weka fs -v"},
 	{Name: "weka_fs_group", Cmd: "weka fs group"},
@@ -1753,9 +2374,9 @@ var defaultCommands = []CommandSpec{
 	// weka_events_major is generated by buildWindowedDefaultCmds with the collection
 	// time window. Do NOT add it here — it needs --start-time matching the window.
 	{Name: "weka_debug_net_peers", Cmd: "weka debug net peers 1"},
-	{Name: "weka_cfgdump", Cmd: "weka local exec -C drives0 -- /weka/cfgdump"}, // raw exec, no -J
+	{Name: "weka_cfgdump", Cmd: "weka local exec -C drives0 -- /weka/cfgdump -S", LocalOnly: true}, // raw exec, no -J
 	// ── version detail ────────────────────────────────────────────────────────
-	{Name: "weka_version_current", Cmd: "weka version current"},
+	{Name: "weka_version_current", Cmd: "weka version current", LocalOnly: true},
 	// ── container / host detail ───────────────────────────────────────────────
 	{Name: "weka_client_target_version", Cmd: "weka cluster client-target-version show"},
 	{Name: "weka_cluster_leader", Cmd: "weka cluster host --leader --no-header --output id"},
@@ -2135,7 +2756,7 @@ var systemCommands = []CommandSpec{
 	// ── processes & disk ─────────────────────────────────────────────────
 	{Name: "ps_elf", Cmd: "ps -elf"},
 	{Name: "df_h", Cmd: "df -h"},
-	{Name: "netstat_all", Cmd: "netstat -nap"},
+	{Name: "netstat_all", Cmd: "netstat -nap", NodeOptional: true},
 	// ── services ─────────────────────────────────────────────────────────
 	{Name: "systemctl_failed", Cmd: "systemctl list-units --failed --no-pager"},
 	// ── swap (must be disabled on Weka backends) ──────────────────────────
@@ -2152,11 +2773,11 @@ var systemCommands = []CommandSpec{
 	// kernel ring buffer with timestamps
 	{Name: "dmesg", Cmd: "dmesg -T"},
 	// ── NIC / OFED / routing ──────────────────────────────────────────────
-	{Name: "lshw_network", Cmd: "lshw -C network -businfo"},
+	{Name: "lshw_network", Cmd: "lshw -C network -businfo", NodeOptional: true},
 	{Name: "ofed_info", Cmd: "ofed_info -s", NodeOptional: true},
 	{Name: "lsmod", Cmd: "lsmod"},
-	{Name: "modinfo_mlx5_core", Cmd: "modinfo mlx5_core"},
-	{Name: "modinfo_ice", Cmd: "modinfo ice"},
+	{Name: "modinfo_mlx5_core", Cmd: "modinfo mlx5_core", NodeOptional: true},
+	{Name: "modinfo_ice", Cmd: "modinfo ice", NodeOptional: true},
 	// ethtool per interface: link speed, duplex, driver, MTU validation
 	// NodeOptional: ethtool may not be installed. Skip virtual interfaces (lo, etc.) that
 	// have no physical device and cause ethtool -i to exit non-zero.
@@ -2387,12 +3008,10 @@ var logFileSpecs = []LogFileSpec{
 
 // ── space checking ────────────────────────────────────────────────────────────
 
-const (
-	// minFreeSpaceMB is the minimum free space (MB) we require on the output
-	// filesystem before starting collection. Writing even a compressed bundle
-	// can temporarily use more than the final size.
-	minFreeSpaceMB = 200
-)
+// minFreeSpaceMB is the minimum free space (MB) we require on the output
+// filesystem and in the temp dir before starting collection. Writing even a
+// compressed bundle can temporarily use more than the final size.
+var minFreeSpaceMB uint64 = 200
 
 type diskInfo struct {
 	AvailMB uint64
@@ -2420,6 +3039,17 @@ func checkDiskSpace(path string) (diskInfo, error) {
 	return diskInfo{AvailMB: availMB, TotalMB: totalMB, Path: dir}, nil
 }
 
+// lowTempSpace says how little space is free in the directory for temporary
+// files, or returns "" if it is enough. The host archives of a cluster run and
+// the output of trace_extractor go there.
+func lowTempSpace() string {
+	di, err := checkDiskSpace(os.TempDir())
+	if err != nil || di.AvailMB >= minFreeSpaceMB {
+		return ""
+	}
+	return fmt.Sprintf("only %d MB free in the temporary directory %s", di.AvailMB, os.TempDir())
+}
+
 // checkRemoteDiskSpace SSHes to sshTarget and returns available space on the
 // filesystem containing path, walking up to an existing ancestor if needed.
 // Path in the returned diskInfo is the ancestor that was actually checked
@@ -2433,9 +3063,11 @@ func checkRemoteDiskSpace(sshTarget, path string) (diskInfo, error) {
 		`p=%s; while [ ! -e "$p" ] && [ "$p" != "/" ]; do p=$(dirname "$p"); done; avail=$(df -m "$p" | awk 'END{print $(NF-2)}'); echo "$avail $p"`,
 		path,
 	)
-	args := append(sshArgs(), sshTarget, cmd)
-	out, err := exec.Command("ssh", args...).Output()
-	if err != nil {
+	ssh := groupCommand(runCtx, "ssh", append(sshArgs(), sshTarget, cmd)...)
+	var out []byte
+	var err error
+	step(func() { out, err = ssh.Output() })
+	if err = commandError(err); err != nil {
 		return diskInfo{}, err
 	}
 	fields := strings.Fields(strings.TrimSpace(string(out)))
@@ -2453,7 +3085,7 @@ func checkRemoteDiskSpace(sshTarget, path string) (diskInfo, error) {
 
 // extraCommandsFile is the template file shipped with the repo. Users add
 // custom commands here; they are collected from the orchestrator node only.
-const extraCommandsFile = wlcBaseDir + "/extra-commands"
+var extraCommandsFile = wlcBaseDir + "/extra-commands"
 
 // blockedBinaries lists command names (matched against the base of the first
 // word) that are never permitted in extra-commands — destructive or
@@ -2477,6 +3109,8 @@ var blockedPrefixes = []string{
 	"weka cluster container deactivate",
 	"weka cluster container remove",
 	"weka cluster container requested-action",
+	"weka cluster container resources", // collected per container by "weka local resources"
+	"weka cluster host resources",
 	"weka cluster drive deactivate",
 	"weka cluster drive remove",
 	"weka local stop",
@@ -2500,8 +3134,10 @@ var blockedPrefixes = []string{
 }
 
 // isBlockedCommand returns (true, reason) if the command matches the denylist.
-// Checks the binary name (base of first word) and full command prefix.
-// Note: does not catch shell tricks such as piping through a blocked binary.
+// Checks the binary name (base of first word) and full command prefix, with
+// any path and spacing.
+// Note: does not catch shell tricks such as piping through a blocked binary or
+// a second command after a separator, nor options before the subcommand.
 func isBlockedCommand(line string) (bool, string) {
 	fields := strings.Fields(line)
 	if len(fields) == 0 {
@@ -2516,6 +3152,7 @@ func isBlockedCommand(line string) (bool, string) {
 	if strings.HasPrefix(bin, "mkfs.") {
 		return true, fmt.Sprintf("%q is not permitted in extra-commands", bin)
 	}
+	line = strings.Join(append([]string{bin}, fields[1:]...), " ")
 	for _, prefix := range blockedPrefixes {
 		if line == prefix || strings.HasPrefix(line, prefix+" ") {
 			return true, fmt.Sprintf("%q is not permitted in extra-commands", prefix)
@@ -2601,36 +3238,70 @@ type FileResult struct {
 	Error     string `json:"error,omitempty"`
 	Skipped   bool   `json:"skipped,omitempty"`
 	SkipNote  string `json:"skip_reason,omitempty"`
+	Note      string `json:"note,omitempty"` // stored, but not exactly as on the host
 }
 
 // HostManifest is written into the archive as collection_manifest.json
 // for each host, describing everything that was attempted and what succeeded.
 type HostManifest struct {
-	Hostname       string          `json:"hostname"`
-	CollectedAt    time.Time       `json:"collected_at"`
-	Profile        string          `json:"profile"`
-	From           *time.Time      `json:"from,omitempty"`
-	To             *time.Time      `json:"to,omitempty"`
-	WekaVersion    string          `json:"weka_version,omitempty"`
-	WekaDown       bool            `json:"weka_down,omitempty"`
-	Commands       []CommandResult `json:"commands"`
-	Files          []FileResult    `json:"files"`
-	Errors         []string        `json:"errors,omitempty"`
-	TotalFiles     int             `json:"total_files"`
-	CollectedFiles int             `json:"collected_files"`
-	FailedFiles    int             `json:"failed_files"`
-	TotalCommands  int             `json:"total_commands"`
-	FailedCommands int             `json:"failed_commands"`
-	Traces         *TraceResult    `json:"traces,omitempty"`
+	Hostname        string          `json:"hostname"`
+	CollectedAt     time.Time       `json:"collected_at"`
+	Profile         string          `json:"profile"`
+	From            *time.Time      `json:"from,omitempty"`
+	To              *time.Time      `json:"to,omitempty"`
+	WekaVersion     string          `json:"weka_version,omitempty"`
+	WekaDown        bool            `json:"weka_down,omitempty"`               // weka status failed
+	WekaNoAuth      bool            `json:"weka_no_auth,omitempty"`            // weka status needs a login
+	NotRoot         bool            `json:"not_root,omitempty"`                // files only root can see are missing
+	ClusterFallback string          `json:"cluster_fallback_reason,omitempty"` // why a cluster run has only this host
+	Commands        []CommandResult `json:"commands"`
+	Files           []FileResult    `json:"files"`
+	Errors          []string        `json:"errors,omitempty"`
+	TotalFiles      int             `json:"total_files"`
+	CollectedFiles  int             `json:"collected_files"`
+	FailedFiles     int             `json:"failed_files"`
+	TotalCommands   int             `json:"total_commands"`
+	FailedCommands  int             `json:"failed_commands"`
+	// SkippedCommands counts the WEKA commands of this node that were not run
+	// because of WekaDown or WekaNoAuth.
+	SkippedCommands int             `json:"skipped_commands,omitempty"`
+	ClusterCommands *clusterCmdInfo `json:"cluster_commands,omitempty"` // --local without --node-only
+	JournalOldest   string          `json:"journal_oldest,omitempty"`   // oldest entry of the system journal (UTC)
+	Traces          *TraceResult    `json:"traces,omitempty"`
 }
+
+// clusterCmdInfo counts the cluster-wide commands and the extra commands. They
+// run once per bundle and are not in the counts of a host.
+type clusterCmdInfo struct {
+	Total      int    `json:"total"`
+	Failed     int    `json:"failed"`
+	Skipped    int    `json:"skipped,omitempty"`
+	SkipReason string `json:"skip_reason,omitempty"`
+}
+
+// wekaGap says why WEKA data of a host is missing, or "".
+func (m *HostManifest) wekaGap() string {
+	switch {
+	case m.WekaDown:
+		return "WEKA not available"
+	case m.SkippedCommands > 0:
+		return fmt.Sprintf("no WEKA login, %d commands skipped", m.SkippedCommands)
+	}
+	return ""
+}
+
+// notRoot is set if this process may not see all files of the host. Reading a
+// folder without permission gives an empty list, not an error.
+var notRoot = runtime.GOOS == "linux" && os.Geteuid() != 0
 
 // TraceResult records what trace collection did on one host. It is written to
 // collection_manifest.json and summarised in cluster_summary.json so that a
 // skipped, failed or empty trace collection is visible in the bundle.
 type TraceResult struct {
-	Status        string   `json:"status"` // ok | no_shards | failed | timeout | skipped
+	Status        string   `json:"status"` // ok | partial | no_shards | failed | timeout | skipped
 	Reason        string   `json:"reason,omitempty"`
 	Shards        int      `json:"shards"`
+	InWindow      *int     `json:"shards_in_window,omitempty"` // of these, started in the window; nil if not known
 	Histograms    int      `json:"histograms"`
 	UnparsedFiles int      `json:"unparsed_files,omitempty"` // files trace_extractor could not parse and skipped
 	ExitCode      int      `json:"exit_code,omitempty"`
@@ -2653,30 +3324,49 @@ var noShellHistory bool
 // discards writes so the functions are safe to call before main initialises it.
 var debugLog io.Writer = io.Discard
 
-func logf(format string, args ...interface{}) {
-	line := fmt.Sprintf(format+"\n", args...)
-	fmt.Fprint(os.Stderr, line)
+// logLine writes one message to the debug log and, if console is set, to
+// stderr. It can hold error text of a command or a remote host, so it is
+// redacted like the bundle.
+func logLine(console bool, msg string) {
+	line := redactText(msg) + "\n"
+	if console {
+		printConsole(line)
+	}
 	fmt.Fprint(debugLog, line)
+}
+
+// printConsole writes to stderr. While the run is being stopped it waits at
+// most a second: a terminal that takes no more output must not hold that up.
+func printConsole(line string) {
+	if runCtx.Err() == nil {
+		fmt.Fprint(os.Stderr, line)
+		return
+	}
+	printed := make(chan struct{})
+	go func() {
+		fmt.Fprint(os.Stderr, line)
+		close(printed)
+	}()
+	select {
+	case <-printed:
+	case <-time.After(time.Second):
+	}
+}
+
+func logf(format string, args ...interface{}) {
+	logLine(true, fmt.Sprintf(format, args...))
 }
 
 func vlogf(format string, args ...interface{}) {
-	line := fmt.Sprintf("[verbose] "+format+"\n", args...)
-	if verbose {
-		fmt.Fprint(os.Stderr, line)
-	}
-	fmt.Fprint(debugLog, line) // always written to log file
+	logLine(verbose, "[verbose] "+fmt.Sprintf(format, args...)) // always written to log file
 }
 
 func warnf(format string, args ...interface{}) {
-	line := fmt.Sprintf("[WARN]  "+format+"\n", args...)
-	fmt.Fprint(os.Stderr, line)
-	fmt.Fprint(debugLog, line)
+	logLine(true, "[WARN]  "+fmt.Sprintf(format, args...))
 }
 
 func errorf(format string, args ...interface{}) {
-	line := fmt.Sprintf("[ERROR] "+format+"\n", args...)
-	fmt.Fprint(os.Stderr, line)
-	fmt.Fprint(debugLog, line)
+	logLine(true, "[ERROR] "+fmt.Sprintf(format, args...))
 }
 
 func phase(name string) {
@@ -2719,9 +3409,10 @@ type cmdOutput struct {
 // If the command failed, "# error: <msg>\n" is added to the header.
 // commandFileContent is the saved file for one command: header lines, then its
 // output. Command output is text, so NUL bytes are removed from the error
-// text and replaced by spaces in the output: the archiver treats a file with a
-// NUL in its first 8 KB as binary and then skips redaction and the
-// anonymizer's IP/MAC passes (WEKA 5.1.50's CLI ends its error text with one).
+// text and replaced by spaces in the output (WEKA 5.1.50's CLI ends its error
+// text with one).
+// JSON output is redacted here, because the archiver no longer sees it as a
+// JSON document once the header is in front.
 func commandFileContent(spec CommandSpec, out []byte, errStr string) []byte {
 	header := "# command: " + spec.Cmd + "\n"
 	if errStr != "" {
@@ -2772,18 +3463,20 @@ func runCommand(spec CommandSpec, timeout time.Duration) (CommandResult, []byte)
 	start := time.Now()
 	result := CommandResult{
 		Name:     spec.Name,
-		Command:  spec.Cmd,
+		Command:  redactText(spec.Cmd),
 		Optional: spec.NodeOptional,
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := context.WithTimeout(runCtx, timeout)
 	defer cancel()
 
-	cmd := exec.CommandContext(ctx, "sh", "-c", spec.Cmd)
-	out, err := cmd.Output()
+	cmd := groupCommand(ctx, "sh", "-c", spec.Cmd)
+	var out []byte
+	var err error
+	step(func() { out, err = cmd.Output() })
 	result.Duration = time.Since(start)
 
-	if err != nil {
+	if err = commandError(err); err != nil {
 		if exitErr, ok := err.(*exec.ExitError); ok {
 			result.ExitCode = exitErr.ExitCode()
 			// Include stderr in output for diagnosis. WEKA 5.1.50's CLI ends
@@ -2797,11 +3490,70 @@ func runCommand(spec CommandSpec, timeout time.Duration) (CommandResult, []byte)
 		} else {
 			result.Error = err.Error()
 		}
+		if ctx.Err() == context.DeadlineExceeded {
+			why := "timed out after " + timeout.String()
+			if exitErr, ok := err.(*exec.ExitError); ok && len(exitErr.Stderr) > 0 {
+				why += ": " + result.Error
+			}
+			result.Error = why
+		}
+		// Here, because the text goes to the console, the debug log, the
+		// manifest and the header of the output file.
+		result.Error = redactText(result.Error)
 		vlogf("  command %q: exit %d: %s", spec.Name, result.ExitCode, result.Error)
 	} else {
 		vlogf("  command %q: OK (%s, %d bytes)", spec.Name, result.Duration.Round(time.Millisecond), len(out))
 	}
 	return result, out
+}
+
+// wekaStatus runs "weka status" once per run, to avoid repeated status calls.
+// It tells whether WEKA answers and whether there is a login.
+var wekaStatus = sync.OnceValues(runWekaStatus)
+
+const wekaStatusTimeout = 30 * time.Second
+
+func runWekaStatus() (CommandResult, []byte) {
+	res, out := runCommand(CommandSpec{Name: "weka status", Cmd: "weka status"}, wekaStatusTimeout)
+	if res.ExitCode == wekaExitNoLogin {
+		warnf("There is %s: what needs one is skipped. To include it, run 'weka user login' first (as root if you use sudo).", skipNoLogin)
+	}
+	return res, out
+}
+
+// wekaExitNoLogin is the exit code of the weka CLI when it needs a login.
+const wekaExitNoLogin = 41
+
+// Why WEKA commands are not run.
+const (
+	skipNoLogin  = "no WEKA login on this host"
+	skipWekaDown = "WEKA not available on this host"
+)
+
+// wekaLoginMissing reports whether commands that talk to the cluster would
+// only fail for lack of a login.
+func wekaLoginMissing() bool {
+	res, _ := wekaStatus()
+	return res.ExitCode == wekaExitNoLogin
+}
+
+// wekaSkipReason says why commands that talk to the cluster are not run on this
+// host, or returns "". If "weka status" failed it is asked once more: WEKA may
+// only have been busy at the start of the run.
+var wekaSkipReason = sync.OnceValue(findWekaSkipReason)
+
+func findWekaSkipReason() string {
+	res, _ := wekaStatus()
+	if res.Error != "" && res.ExitCode != wekaExitNoLogin {
+		res, _ = runWekaStatus()
+	}
+	switch {
+	case res.ExitCode == wekaExitNoLogin:
+		return skipNoLogin
+	case res.Error != "":
+		return skipWekaDown
+	}
+	return ""
 }
 
 // journalctlWithWindow runs journalctl filtered to the collection time window.
@@ -2819,6 +3571,18 @@ func journalctlWithWindow(from, to time.Time, timeout time.Duration) (CommandRes
 		cmd = "journalctl --no-pager -n 10000"
 	}
 	return runCommand(CommandSpec{Name: "journalctl", Cmd: cmd}, timeout)
+}
+
+// journalOldest returns the time of the oldest entry of the system journal, or
+// the zero time. The journals of users are left out: they can be much older.
+func journalOldest(timeout time.Duration) time.Time {
+	_, out := runCommand(CommandSpec{Name: "journalctl_oldest", Cmd: "journalctl --system --no-pager -q -o short-unix | head -n 1"}, timeout)
+	stamp, _, _ := strings.Cut(string(out), ".")
+	secs, err := strconv.ParseInt(strings.TrimSpace(stamp), 10, 64)
+	if err != nil {
+		return time.Time{}
+	}
+	return time.Unix(secs, 0)
 }
 
 // ── log file collector ────────────────────────────────────────────────────────
@@ -2845,66 +3609,77 @@ func globBase(pattern string) string {
 	return filepath.Dir(pattern[:idx]) + "/"
 }
 
-// prepareFileReader returns the reader, size, and archive destination name to
-// use when adding srcPath to the tar archive.
-//
-// For .gz rotated log files the file is decompressed into a temp file so that
-// the outer gzip archive can compress the plaintext data — individually
-// pre-compressed chunks inside a tar.gz are opaque to the outer compressor and
-// produce no savings. Decompressing first lets gzip work across all log content
-// together, significantly improving the overall compression ratio.
-//
-// On any decompression error the function falls back to the original compressed
-// file so collection always succeeds. The returned cleanup func (if non-nil)
-// must be called after the caller is done reading.
-func prepareFileReader(f *os.File, info os.FileInfo, srcPath, destPath string) (reader io.Reader, size int64, archiveDest string, cleanup func()) {
-	if !strings.HasSuffix(srcPath, ".gz") {
-		// Not gzip — use LimitReader to guard against live-growing files.
-		return io.LimitReader(f, info.Size()), info.Size(), destPath, nil
-	}
+// maxUnpackedLog limits the size of an unpacked .gz, which is held in memory.
+var maxUnpackedLog int64 = 512 << 20
 
-	gz, err := gzip.NewReader(f)
+// compressedLogFormats are recognised by file name or by the first bytes.
+var compressedLogFormats = []struct{ ext, magic string }{
+	{".gz", "\x1f\x8b"},
+	{".xz", "\xfd7zXZ\x00"},
+	{".zst", "\x28\xb5\x2f\xfd"},
+	{".bz2", "BZh91AY&SY"},
+}
+
+// unpackLog returns what to archive for a log file with the given content and
+// archive name. Compressed content cannot be redacted, so a .gz is unpacked
+// (which also lets the bundle compress all logs together) and other formats
+// are left out: then skip says why. note says how content differs from the
+// file. taken means that there is also a file with the name without .gz.
+func unpackLog(data []byte, dest string, taken bool) (content []byte, name, note, skip string) {
+	content, name = data, dest
+	for _, f := range compressedLogFormats {
+		if !bytes.HasPrefix(data, []byte(f.magic)) && (!strings.HasSuffix(dest, f.ext) || isLikelyText(data)) {
+			continue
+		}
+		if f.ext != ".gz" {
+			return nil, dest, "", f.ext + " data is not unpacked and cannot be redacted"
+		}
+		var err error
+		if content, note, err = gunzipLog(data); err != nil {
+			return nil, dest, "", fmt.Sprintf("damaged .gz (%v), nothing could be unpacked", err)
+		}
+		name = strings.TrimSuffix(dest, ".gz")
+		if taken {
+			name += ".unpacked"
+		}
+		break
+	}
+	if n := bytes.Count(content, []byte{0}); n > 0 && isLikelyText(content) {
+		nulNote := fmt.Sprintf("%d NUL bytes in the text, each run stored as one space", n)
+		note = strings.TrimPrefix(note+"; "+nulNote, "; ")
+	}
+	return content, name, note, ""
+}
+
+// gunzipLog unpacks a .gz in memory. Of a damaged or very large one it keeps
+// the start, up to the last complete line: redaction may not recognise a
+// value that is cut.
+func gunzipLog(data []byte) (out []byte, note string, err error) {
+	gz, err := gzip.NewReader(bytes.NewReader(data))
 	if err != nil {
-		// Not a valid gzip stream — fall back to raw copy.
-		_, _ = f.Seek(0, 0)
-		return io.LimitReader(f, info.Size()), info.Size(), destPath, nil
+		return nil, "", err
 	}
-
-	tmp, err := os.CreateTemp("", "wlc-decomp-*")
-	if err != nil {
-		gz.Close()
-		_, _ = f.Seek(0, 0)
-		return io.LimitReader(f, info.Size()), info.Size(), destPath, nil
+	out, err = io.ReadAll(io.LimitReader(gz, maxUnpackedLog+1))
+	switch {
+	case int64(len(out)) > maxUnpackedLog:
+		out = out[:maxUnpackedLog]
+		note = fmt.Sprintf("only the first %d MB of the unpacked .gz are kept", maxUnpackedLog>>20)
+	case err != nil && len(out) == 0:
+		return nil, "", err
+	case err != nil:
+		note = fmt.Sprintf("damaged .gz (%v): only the part that could be unpacked is kept", err)
+	default:
+		return out, "", nil
 	}
-
-	if _, err := io.Copy(tmp, gz); err != nil {
-		gz.Close()
-		tmp.Close()
-		os.Remove(tmp.Name())
-		_, _ = f.Seek(0, 0)
-		return io.LimitReader(f, info.Size()), info.Size(), destPath, nil
+	if i := bytes.LastIndexByte(out, '\n'); i >= 0 {
+		out = out[:i+1]
 	}
-	gz.Close()
-
-	tmpInfo, err := tmp.Stat()
-	if err != nil {
-		tmp.Close()
-		os.Remove(tmp.Name())
-		_, _ = f.Seek(0, 0)
-		return io.LimitReader(f, info.Size()), info.Size(), destPath, nil
-	}
-	_, _ = tmp.Seek(0, 0)
-
-	return tmp, tmpInfo.Size(), strings.TrimSuffix(destPath, ".gz"), func() {
-		tmp.Close()
-		os.Remove(tmp.Name())
-	}
+	return out, note, nil
 }
 
 // collectLogFile adds a single log file to the tar writer.
 // destPath is the full path inside the archive (archiveRoot already included).
-// .gz rotated files are transparently decompressed before archiving so the
-// outer gzip can compress all log content together for a better overall ratio.
+// Compressed files are handled by unpackLog.
 // Returns a FileResult describing success or failure.
 func collectLogFile(tw *tar.Writer, srcPath, destPath string) FileResult {
 	result := FileResult{
@@ -2928,27 +3703,29 @@ func collectLogFile(tw *tar.Writer, srcPath, destPath string) FileResult {
 		return result
 	}
 
-	reader, size, archiveDest, cleanup := prepareFileReader(f, info, srcPath, destPath)
-	if cleanup != nil {
-		defer cleanup()
-	}
-	result.DestPath = archiveDest
-	result.SizeBytes = size
-
-	// Always read log content into memory so credential redaction and (when
-	// --anonymize is set) anonymization can be applied before archiving.
-	// addBytesToArchiveWithMtime skips regex passes on binary content via
-	// isLikelyText, so the in-memory round-trip is safe for all file types.
-	data, readErr := io.ReadAll(reader)
+	// The content is read into memory so that it can be redacted and (with
+	// --anonymize) anonymized. LimitReader guards against live-growing files.
+	data, readErr := io.ReadAll(io.LimitReader(f, info.Size()))
 	if readErr != nil {
 		result.Error = fmt.Sprintf("read: %v", readErr)
 		return result
 	}
-	if err := addBytesToArchiveWithMtime(tw, archiveDest, data, info.ModTime()); err != nil {
+	taken := false
+	if plain, ok := strings.CutSuffix(srcPath, ".gz"); ok {
+		_, err := os.Lstat(plain)
+		taken = err == nil
+	}
+	data, result.DestPath, result.Note, result.SkipNote = unpackLog(data, destPath, taken)
+	if result.SkipNote != "" {
+		result.Skipped = true
+		return result
+	}
+	result.SizeBytes = int64(len(data))
+	if err := addBytesToArchiveWithMtime(tw, result.DestPath, data, info.ModTime()); err != nil {
 		result.Error = fmt.Sprintf("tar write: %v", err)
 		return result
 	}
-	vlogf("  file %s: OK (%d bytes)", srcPath, size)
+	vlogf("  file %s: OK (%d bytes)", srcPath, len(data))
 	return result
 }
 
@@ -2958,12 +3735,7 @@ func addBytesToArchiveWithMtime(tw *tar.Writer, name string, data []byte, mtime 
 	if globalAnonymizer.enabled {
 		name = string(globalAnonymizer.Apply([]byte(name)))
 	}
-	if isLikelyText(data) {
-		data = redactSensitive(data)
-		data = globalAnonymizer.Apply(data)
-	} else {
-		data = globalAnonymizer.ApplyLiteralOnly(data)
-	}
+	data = archiveContent(data)
 	hdr := &tar.Header{
 		Name:    name,
 		Mode:    0644,
@@ -2977,38 +3749,73 @@ func addBytesToArchiveWithMtime(tw *tar.Writer, name string, data []byte, mtime 
 	return err
 }
 
-// isLikelyText returns true when the first 8 KB of b contains no NUL bytes.
-// Used to skip credential redaction and anonymization on binary content
-// (atop.stats files, etc.) — running text-oriented regexes on binary is slow
-// and can corrupt bytes that happen to match by chance (e.g. an IPv4-shaped
-// 4-byte sequence in a binary timestamp).
-func isLikelyText(b []byte) bool {
-	n := len(b)
-	if n > 8192 {
-		n = 8192
+// archiveContent returns data as it is stored in the bundle: text redacted
+// and anonymized, binary data (atop files, trace archives) with only the
+// anonymizer's exact replacements, because the patterns could match and
+// corrupt it. A run of NUL bytes in text becomes one space, so that it cannot
+// separate a credential's name from its value.
+func archiveContent(data []byte) []byte {
+	if !isLikelyText(data) {
+		return globalAnonymizer.ApplyLiteralOnly(data)
 	}
-	return !bytes.Contains(b[:n], []byte{0})
+	if bytes.IndexByte(data, 0) >= 0 {
+		data = squeezeNULs(data)
+	}
+	return globalAnonymizer.Apply(redactSensitive(data))
+}
+
+// squeezeNULs replaces every run of NUL bytes with one space.
+func squeezeNULs(b []byte) []byte {
+	var out []byte
+	for {
+		i := bytes.IndexByte(b, 0)
+		if i < 0 {
+			return append(out, b...)
+		}
+		out = append(append(out, b[:i]...), ' ')
+		b = bytes.TrimLeft(b[i:], "\x00")
+	}
+}
+
+// isLikelyText reports whether b is text. Without NUL bytes near the start it
+// is. With them it still can be, because a log can hold a long run of them
+// after a crash or a rotation: then the first 64 KB of other bytes decide.
+// Text has almost no other control characters; in compressed or binary data 7%
+// or more of the bytes are. Tab to carriage return, backspace, escape (colours)
+// and the group separator (audit records) do occur in text. UTF-16 text (byte
+// order mark at the start) is not changed, so it counts as binary.
+func isLikelyText(b []byte) bool {
+	if bytes.IndexByte(b[:min(len(b), 8<<10)], 0) < 0 {
+		return true
+	}
+	if bytes.HasPrefix(b, []byte("\xff\xfe")) || bytes.HasPrefix(b, []byte("\xfe\xff")) {
+		return false
+	}
+	seen, control := 0, 0
+	for _, c := range b {
+		if c == 0 {
+			continue
+		}
+		if c < 0x20 && (c < '\b' || c > '\r') && c != 0x1b && c != 0x1d || c == 0x7f {
+			control++
+		}
+		if seen++; seen == 64<<10 {
+			break
+		}
+	}
+	return control <= 8 || control*100 <= seen*3
 }
 
 // addBytesToArchive adds in-memory bytes as a file in the tar archive.
-// Text content passes through credential redaction and (when --anonymize is on)
-// the full anonymizer pipeline. Binary content (detected via NUL bytes in the
-// first 8 KB) is passed through the *literal-only* anonymizer pass — exact
-// byte-sequence substitution that is safe on binary; the regex-based IPv4
-// and MAC passes are skipped because they could match incidental byte
-// sequences in binary content. The archive path (name) is always run through
+// The content is redacted and anonymized by archiveContent. The archive path
+// (name) is always run through
 // the full anonymizer when enabled, so directory structure does not leak
 // hostnames or IPs.
 func addBytesToArchive(tw *tar.Writer, name string, data []byte) error {
 	if globalAnonymizer.enabled {
 		name = string(globalAnonymizer.Apply([]byte(name)))
 	}
-	if isLikelyText(data) {
-		data = redactSensitive(data)
-		data = globalAnonymizer.Apply(data)
-	} else {
-		data = globalAnonymizer.ApplyLiteralOnly(data)
-	}
+	data = archiveContent(data)
 	hdr := &tar.Header{
 		Name:    name,
 		Mode:    0644,
@@ -3297,16 +4104,7 @@ func collectProcessSnapshot(tw *tar.Writer, hostRoot string) {
 
 		// /proc/PID/cmdline — NUL-separated argv; empty for kernel threads.
 		if cmdData, err := os.ReadFile(base + "/cmdline"); err == nil && len(cmdData) > 0 {
-			args := strings.Split(strings.TrimRight(string(cmdData), "\x00"), "\x00")
-			var parts []string
-			for _, a := range args {
-				if a != "" {
-					parts = append(parts, a)
-				}
-			}
-			if len(parts) > 0 {
-				snap.Cmdline = strings.Join(parts, " ")
-			}
+			snap.Cmdline = procCmdline(cmdData)
 		}
 		if snap.Cmdline == "" {
 			snap.Cmdline = "[" + snap.Comm + "]" // kernel thread
@@ -3402,6 +4200,14 @@ func collectProcessSnapshot(tw *tar.Writer, hostRoot string) {
 	logf("  process_snapshot: collected %d processes", len(snaps))
 }
 
+// procCmdline turns /proc/PID/cmdline into one redacted line. It is redacted
+// here because the snapshot is stored as JSON, where the rule for "name: value"
+// lines does not apply.
+func procCmdline(data []byte) string {
+	args := strings.FieldsFunc(string(data), func(r rune) bool { return r == 0 })
+	return redactText(strings.Join(args, " "))
+}
+
 // ── local collection ──────────────────────────────────────────────────────────
 
 // CollectLocal collects all logs and command outputs from the local host and
@@ -3431,6 +4237,10 @@ func CollectLocal(tw *tar.Writer, archiveRoot, profile string, from, to time.Tim
 	if !to.IsZero() {
 		t := to
 		manifest.To = &t
+	}
+	if notRoot {
+		manifest.NotRoot = true
+		warnf("[%s] not running as root: logs and command output that only root can read are missing, often without an error. Use sudo to include them.", hostname)
 	}
 
 	hostRoot := filepath.Join(archiveRoot, "hosts", pathHostname)
@@ -3471,47 +4281,26 @@ func CollectLocal(tw *tar.Writer, archiveRoot, profile string, from, to time.Tim
 	// ── phase: weka CLI commands (parallel) ───────────────────────────────
 	phase(fmt.Sprintf("[%s] Weka commands (profile: %s, %d parallel)", hostname, profile, cmdWorkers))
 
-	// Auth probe: run weka status with a short timeout to detect two failure modes:
-	//   exit 41          → auth required; skip cluster commands but keep weka local ps/resources
-	//   timeout/other    → container down; skip all weka commands (local agent is also unavailable)
-	// Using a short probe timeout (10s) avoids a 120s hang per batch when the container is down.
-	type wekaState int
-	const (
-		wekaOK     wekaState = iota
-		wekaNoAuth           // exit 41 — needs login
-		wekaDown             // container down or unresponsive
-	)
-	weka := wekaOK
-	{
-		probe := CommandSpec{Name: "weka_auth_probe", Cmd: "weka status"}
-		probeResult, _ := runCommand(probe, 10*time.Second)
-		if probeResult.ExitCode == 41 {
-			weka = wekaNoAuth
-			warnf("[%s] Weka authentication required — run 'weka user login' first. Skipping Weka commands (weka local ps/resources still collected).", hostname)
-		} else if probeResult.ExitCode != 0 {
-			weka = wekaDown
-			manifest.WekaDown = true
-			warnf("[%s] Weka container unavailable (weka status exit %d) — skipping all Weka commands. Log files from /opt/weka/logs/ still collected.", hostname, probeResult.ExitCode)
-		}
+	switch wekaSkipReason() {
+	case skipNoLogin:
+		manifest.WekaNoAuth = true
+	case skipWekaDown:
+		manifest.WekaDown = true
+		status, _ := wekaStatus()
+		warnf("[%s] WEKA is not available (weka status: %s). Only 'weka local' commands and log files are collected.", hostname, truncateCmdError(status.Error))
 	}
 
 	allWekaCmds := append(append(append([]CommandSpec{}, defaultCommands...), buildWindowedDefaultCmds(from, to)...), buildProfileCommands(profile, from, to)...)
 
-	// Filter commands based on weka availability:
-	//   wekaOK     → run everything
-	//   wekaNoAuth → run LocalOnly commands only (weka local ps/resources talk to local agent, not cluster)
-	//   wekaDown   → skip everything (local agent is also down)
 	var wekaToRun []CommandSpec
 	var skippedClusterCmds int
 	for _, spec := range allWekaCmds {
-		if weka == wekaDown {
-			continue
-		}
-		if weka == wekaNoAuth && !spec.LocalOnly {
-			continue
-		}
 		if nodeOnly && !spec.NodeLocal {
 			skippedClusterCmds++
+			continue
+		}
+		if (manifest.WekaDown || manifest.WekaNoAuth) && !spec.LocalOnly {
+			manifest.SkippedCommands++
 			continue
 		}
 		wekaToRun = append(wekaToRun, spec)
@@ -3519,9 +4308,10 @@ func CollectLocal(tw *tar.Writer, archiveRoot, profile string, from, to time.Tim
 	if skippedClusterCmds > 0 {
 		vlogf("  [%s] skipping %d cluster-wide commands (--node-only)", hostname, skippedClusterCmds)
 	}
-	if weka == wekaOK {
-		logf("  [%s] running %d weka commands", hostname, len(wekaToRun))
+	if manifest.SkippedCommands > 0 {
+		vlogf("  [%s] skipping %d commands that need a running WEKA and a login", hostname, manifest.SkippedCommands)
 	}
+	logf("  [%s] running %d weka commands", hostname, len(wekaToRun))
 	wekaOutputs := runCommandsParallel(wekaToRun, cmdTimeout, cmdWorkers)
 	for i, spec := range wekaToRun {
 		co := wekaOutputs[i]
@@ -3567,8 +4357,14 @@ func CollectLocal(tw *tar.Writer, archiveRoot, profile string, from, to time.Tim
 		var containers []struct {
 			Name string `json:"name"`
 		}
-		if localPSJSON, err := exec.Command("weka", "local", "ps", "-v", "-J").Output(); err == nil {
-			_ = json.Unmarshal(localPSJSON, &containers)
+		res, localPSJSON := runCommand(CommandSpec{Name: "container list", Cmd: "weka local ps -v -J"}, cmdTimeout)
+		if res.Error == "" {
+			if err := json.Unmarshal(localPSJSON, &containers); err != nil {
+				res.Error = "output is not as expected: " + err.Error()
+			}
+		}
+		if res.Error != "" {
+			warnf("[%s] could not list the local containers, their resources are not collected: %s", hostname, truncateCmdError(res.Error))
 		}
 		for _, c := range containers {
 			activeContainerDirs[c.Name] = true
@@ -3632,6 +4428,22 @@ func CollectLocal(tw *tar.Writer, archiveRoot, profile string, from, to time.Tim
 	manifest.Commands = append(manifest.Commands, result)
 	if result.Error != "" {
 		warnf("[%s] journalctl failed: %s", hostname, result.Error)
+	} else {
+		oldest := journalOldest(cmdTimeout)
+		at := oldest.UTC().Format(time.RFC3339)
+		if !oldest.IsZero() {
+			manifest.JournalOldest = at
+		}
+		empty := len(bytes.TrimSpace(out)) == 0 || bytes.HasSuffix(bytes.TrimSpace(out), []byte("-- No entries --"))
+		switch {
+		case oldest.IsZero() && empty:
+			warnf("[%s] no journal could be read", hostname)
+		case oldest.IsZero(): // not every journalctl can tell its time
+		case oldest.After(from) && !from.IsZero():
+			warnf("[%s] the journal starts at %s, after the start of the window", hostname, at)
+		case empty:
+			warnf("[%s] the journal has no entries for the window (its oldest entry is from %s)", hostname, at)
+		}
 	}
 	jctlSpec := CommandSpec{Name: "journalctl", Cmd: result.Command}
 	_ = addBytesToArchive(tw, filepath.Join(hostRoot, "system", "journalctl.txt"), commandFileContent(jctlSpec, out, result.Error))
@@ -3737,8 +4549,13 @@ func CollectLocal(tw *tar.Writer, archiveRoot, profile string, from, to time.Tim
 			destPath := filepath.Join(archiveRoot, "hosts", pathHostname, spec.DestDir, relPath)
 			fr := collectLogFile(tw, srcPath, destPath)
 			manifest.Files = append(manifest.Files, fr)
-			if fr.Error != "" {
+			switch {
+			case fr.Error != "":
 				warnf("[%s] file %s: %s", hostname, srcPath, fr.Error)
+			case fr.SkipNote != "":
+				warnf("[%s] file %s not collected: %s", hostname, srcPath, fr.SkipNote)
+			case fr.Note != "":
+				warnf("[%s] file %s: %s", hostname, srcPath, fr.Note)
 			}
 		}
 	}
@@ -3819,6 +4636,60 @@ type HostResult struct {
 	TempFile string // path to temp .tar.gz on disk; caller must os.Remove when done
 	Err      error
 	Stderr   string // remote stderr when the run failed (written to COLLECTION_FAILED.txt)
+	keep     func() // TempFile stays when the run ends early (see removeOnInterrupt)
+}
+
+// runOnNode runs command, a node's collection with the time limit limit, over
+// ssh. It returns the node's stderr and why the run failed. ssh itself gets 3
+// minutes more, for a node that does not even react to its limit. With stdout
+// set, the node's bundle goes there, and the node notices when we are gone
+// (see watchStdin). Unless ssh itself failed, the host is no longer active.
+func runOnNode(host, command string, limit time.Duration, stdout *os.File) (stderr string, err error) {
+	ctx, cancel := context.WithTimeout(runCtx, limit+3*time.Minute)
+	defer cancel()
+	cmd := groupCommand(ctx, "ssh", append(sshArgs(), sshTarget(host), command)...)
+	var buf bytes.Buffer
+	cmd.Stderr = &buf
+	if stdout != nil {
+		cmd.Stdout = stdout
+		_, _ = cmd.StdinPipe() // open until ssh ends
+	}
+	start := time.Now()
+	step(func() { err = cmd.Run() })
+	switch code := cmd.ProcessState.ExitCode(); {
+	case code == 137: // the collector was killed, its extractor can still run
+		cleanRemoteHost(host)
+	case code >= 0 && code != 255:
+		activeRemoteHosts.Delete(host)
+	}
+	stderr = redactText(strings.TrimSpace(buf.String()))
+	if err = commandError(err); err != nil {
+		err = remoteRunError(err, stderr, time.Since(start), limit)
+	}
+	return stderr, err
+}
+
+// remoteRunError says why a node's run failed that took this long. timeout(1)
+// exits 124 at the limit, or 137 if it had to kill the collector after that.
+func remoteRunError(runErr error, stderr string, took, limit time.Duration) error {
+	exitErr, ok := runErr.(*exec.ExitError)
+	if !ok {
+		return fmt.Errorf("SSH error: %v", runErr)
+	}
+	code := exitErr.ExitCode() // -1: ssh was killed on this host
+	switch {
+	case code == 124, (code == 137 || code == -1) && took >= limit:
+		return fmt.Errorf("timed out after %s, try --start-time to reduce the collection size", limit)
+	case code == 137:
+		left := ""
+		if collectTraces {
+			left = " (it may have left a folder /tmp/wlc-traces-* there)"
+		}
+		return fmt.Errorf("process killed on the remote host, probably out of memory%s, try --start-time to reduce the collection size: %s", left, remoteErrorSummary(stderr))
+	case code == -1:
+		return fmt.Errorf("SSH error: %v", runErr)
+	}
+	return remoteFailure(code, stderr)
 }
 
 // remoteFailure turns a failed remote run into a short error: ssh's own
@@ -3827,6 +4698,13 @@ type HostResult struct {
 func remoteFailure(exitCode int, stderr string) error {
 	stderr = strings.TrimSpace(stderr)
 	if exitCode == 255 {
+		// ssh prints no reason when it loses a session (LogLevel=ERROR).
+		if stderr == "" {
+			return errors.New("ssh connection lost")
+		}
+		if strings.Contains(stderr, "weka-log-collector "+version) {
+			return fmt.Errorf("ssh connection lost, last output: %s", lastNonEmptyLine(stderr))
+		}
 		return fmt.Errorf("SSH failed (exit 255): %s", lastNonEmptyLine(stderr))
 	}
 	return fmt.Errorf("remote run failed (exit %d): %s", exitCode, remoteErrorSummary(stderr))
@@ -3862,9 +4740,10 @@ func remoteErrorSummary(stderr string) string {
 	return lastNonEmptyLine(stderr)
 }
 
-// activeRemoteHosts tracks hosts currently being collected/uploaded via SSH.
+// activeRemoteHosts holds the hosts that have our binaries or a running
+// collector, from the deploy to the end of the host's run.
 // Key: host IP (string), Value: remote binary path (string).
-// Used by the signal handler to kill orphaned remote processes on interrupt.
+// cleanRemoteHosts works through it.
 var activeRemoteHosts sync.Map
 
 // sshUserOverride is set by the --ssh-user flag. Empty means "use the default".
@@ -3932,28 +4811,30 @@ func remoteRun(host, remoteBin, collectionCmd string, base time.Duration, upload
 // by the orchestrator); the bundle is streamed back on stdout. Traces run
 // after log collection under their own --trace-timeout, so the limit leaves
 // room for them and for streaming them back.
-func collectRemoteCommand(host, remoteBin, profile string, from, to time.Time, containerNames []string, base time.Duration) (time.Duration, string) {
+func collectRemoteCommand(host, remoteBin, profile string, from, to time.Time, containerNames []string, cmdTimeout time.Duration) (time.Duration, string) {
 	collectionCmd := shellJoin(append([]string{
 		remoteBin,
 		"--local",
 		"--node-only",
 		"--profile", profile,
 		"--output", "-",
+		"--stop-on-stdin-eof",
+		"--cmd-timeout", cmdTimeout.String(),
 	}, remoteNodeArgs(host, from, to, containerNames)...))
-	return remoteRun(host, remoteBin, collectionCmd, base, false)
+	return remoteRun(host, remoteBin, collectionCmd, 5*cmdTimeout+2*wekaStatusTimeout, false)
 }
 
 // uploadRemoteCommand builds a node run with --upload: the node collects
 // and uploads its own bundle. The limit leaves room for the trace step and
 // for uploading its archive, which can be much larger than the logs.
-func uploadRemoteCommand(host, remoteBin, profile string, from, to time.Time, containerNames []string, sessionID int64, compression string, base time.Duration) (time.Duration, string) {
+func uploadRemoteCommand(host, remoteBin, profile string, from, to time.Time, containerNames []string, sessionID int64, compression string, cmdTimeout time.Duration) (time.Duration, string) {
 	args := []string{remoteBin, "--local", "--node-only", "--upload", "--profile", profile,
-		"--upload-session-id", strconv.FormatInt(sessionID, 10)}
+		"--upload-session-id", strconv.FormatInt(sessionID, 10), "--cmd-timeout", cmdTimeout.String()}
 	if compression != "" && compression != "gzip" {
 		args = append(args, "--compression", compression)
 	}
 	args = append(args, remoteNodeArgs(host, from, to, containerNames)...)
-	return remoteRun(host, remoteBin, shellJoin(args), base, true)
+	return remoteRun(host, remoteBin, shellJoin(args), 10*cmdTimeout+2*wekaStatusTimeout, true)
 }
 
 // validateTraceTimeout checks --trace-timeout: positive and at most
@@ -3969,37 +4850,101 @@ func validateTraceTimeout(d time.Duration) error {
 const traceWindowTolerance = time.Minute
 
 // exitCleanups holds local cleanups (temp files) that must also run when the
-// process ends through os.Exit, which skips deferred calls: exitProcess and
-// the Ctrl-C handlers run them.
+// process ends through os.Exit, which skips deferred calls: exitProcess runs
+// them.
 var (
 	exitCleanupsMu sync.Mutex
 	exitCleanups   []func()
 )
 
-// addExitCleanup registers f to run on exitProcess and in the Ctrl-C handlers.
+// addExitCleanup registers f to run in exitProcess.
 func addExitCleanup(f func()) {
 	exitCleanupsMu.Lock()
 	exitCleanups = append(exitCleanups, f)
 	exitCleanupsMu.Unlock()
 }
 
-// runExitCleanups runs every registered cleanup (a snapshot, so a cleanup
-// registered concurrently cannot race the iteration).
+// runExitCleanups runs the registered cleanups, the last one first, like defer
+// (on a snapshot, so a cleanup registered concurrently cannot race it).
 func runExitCleanups() {
 	exitCleanupsMu.Lock()
 	fs := append([]func(){}, exitCleanups...)
 	exitCleanupsMu.Unlock()
-	for _, f := range fs {
-		f()
+	for i := len(fs) - 1; i >= 0; i-- {
+		fs[i]()
 	}
 }
 
-// exitProcess runs exitCleanups and exits. Used instead of os.Exit on paths
-// that can run after a cleanup was registered (the trace_extractor copy).
-// Invariant: bare os.Exit calls elsewhere in this file are only on paths that
-// execute before any cleanup is registered — early flag parsing, subcommand
-// dispatch, and argument validation — so they cannot skip a pending cleanup.
+// runCtx ends when the run is being stopped. The commands and ssh sessions of
+// a run belong to it.
+var runCtx, cancelRun = context.WithCancel(context.Background())
+
+// activeSteps counts the calls of step that are at work.
+var activeSteps atomic.Int32
+
+// step runs f: a command, or the creation of a file together with the
+// registration of its cleanup. Stopping the run waits for the steps that have
+// begun. From then on step does not return, so that nothing more is started,
+// reported or written.
+func step(f func()) {
+	activeSteps.Add(1)
+	if runCtx.Err() == nil {
+		f()
+	}
+	activeSteps.Add(-1)
+	stopIfInterrupted()
+}
+
+// stopIfInterrupted parks the caller for good when the run is being stopped.
+func stopIfInterrupted() {
+	if runCtx.Err() != nil {
+		select {}
+	}
+}
+
+// groupCommand returns a command that is killed when ctx ends, together with
+// everything it has started. A Ctrl-C in the terminal does not reach it,
+// because it has its own process group: exitProcess stops it.
+func groupCommand(ctx context.Context, name string, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		if err == syscall.ESRCH {
+			return os.ErrProcessDone // it has just ended by itself
+		}
+		return err
+	}
+	cmd.WaitDelay = 5 * time.Second
+	return cmd
+}
+
+// commandError is the error of a groupCommand. That something the command has
+// started in the background still held the output open is none: the command
+// itself has ended with 0.
+func commandError(err error) error {
+	if errors.Is(err, exec.ErrWaitDelay) {
+		return nil
+	}
+	return err
+}
+
+// exiting is taken once, by whoever ends the process, and never given back.
+var exiting sync.Mutex
+
+// exitProcess ends the run: it stops the steps that are at work, runs the exit
+// cleanups and exits. Only the first caller gets through, so the main flow and
+// the signal handler cannot cut each other short. Used instead of os.Exit once
+// a cleanup can be registered. Bare os.Exit calls elsewhere in this file are
+// only on paths before that: early flag parsing, subcommand dispatch and
+// argument validation.
 func exitProcess(code int) {
+	exiting.Lock()
+	cancelRun()
+	// 3 s, because a process that hangs in the kernel cannot be killed.
+	for i := 0; i < 60 && activeSteps.Load() > 0; i++ {
+		time.Sleep(50 * time.Millisecond)
+	}
 	runExitCleanups()
 	os.Exit(code)
 }
@@ -4011,101 +4956,88 @@ func exitProcess(code int) {
 func removeOnInterrupt(path string) (done func()) {
 	var finished atomic.Bool
 	addExitCleanup(func() {
-		if !finished.Load() {
+		if finished.Load() {
+			return
+		}
+		// Not a device or pipe given as --output.
+		if fi, err := os.Stat(path); err == nil && fi.Mode().IsRegular() {
 			os.Remove(path)
 		}
 	})
 	return func() { finished.Store(true) }
 }
 
-// uploadSignalSetup arranges Ctrl-C cleanup of an upload's staged files and
-// returns a function that undoes it. Under the cluster handler (cluster
-// --upload, where the orchestrator uploads its own bundle while remote nodes
-// still run) it only registers the cleanup, which that handler runs after
-// killing the remote collectors; a second handler would exit first and leave
-// them running. Otherwise it installs its own handler.
-func uploadSignalSetup(linkCleanup func()) func() {
-	if clusterSignalHandler.Load() {
-		addExitCleanup(linkCleanup)
-		return func() {}
-	}
-	stopEarlySignalHandler()
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, terminationSignals()...)
-	go func() {
-		if _, ok := <-sigCh; ok {
-			linkCleanup()
-			warnf("Upload interrupted — cleaned up staging files")
-			exitProcess(1)
+// createOutput creates the file of a bundle; see createPrivate and
+// removeOnInterrupt.
+func createOutput(path string) (f *os.File, done func(), err error) {
+	step(func() {
+		if f, err = createPrivate(path); err == nil {
+			done = removeOnInterrupt(path)
 		}
-	}()
-	return func() {
-		signal.Stop(sigCh)
-		close(sigCh)
-	}
+	})
+	return f, done, err
 }
 
-// clusterSignalHandler is set once the cluster-mode Ctrl-C handler is
-// installed. That handler must kill the remote collectors before the process
-// exits, so no other handler may be installed next to it; code that needs
-// cleanup on Ctrl-C registers it with addExitCleanup instead.
-var clusterSignalHandler atomic.Bool
-
-// earlySig is the Ctrl-C handler installed once a cleanup is registered and
-// before a more specific handler exists; stopEarlySignalHandler hands over.
-var (
-	earlySigMu sync.Mutex
-	earlySig   chan os.Signal
-)
-
-// terminationSignals are the signals every handler here acts on: interrupt,
+// terminationSignals are the signals that stop a run: interrupt,
 // SIGTERM (the orchestrator's pkill of a node run, timeout(1)) and SIGHUP (a
 // closed terminal or dropped ssh session). SIGHUP is left out when the run
 // was started with it ignored (nohup), so handling it does not undo nohup.
-// All handlers use this list, so handing over from one to the next never
-// leaves a signal at its default action, which skips every cleanup.
+// SIGPIPE stops a run only if its output is gone, see outputGone.
 func terminationSignals() []os.Signal {
-	sigs := []os.Signal{os.Interrupt, syscall.SIGTERM}
+	sigs := []os.Signal{os.Interrupt, syscall.SIGTERM, syscall.SIGPIPE}
 	if !signal.Ignored(syscall.SIGHUP) {
 		sigs = append(sigs, syscall.SIGHUP)
 	}
 	return sigs
 }
 
-// startEarlySignalHandler makes the terminationSignals run exitCleanups (and
-// release the run lock when this run holds it) until stopEarlySignalHandler
-// is called.
-func startEarlySignalHandler(holdsRunLock bool) {
-	earlySigMu.Lock()
-	defer earlySigMu.Unlock()
-	if earlySig != nil {
-		return
-	}
-	ch := make(chan os.Signal, 1)
+// startSignalHandler makes the terminationSignals stop the run through
+// exitProcess. It is the only handler, from the start of a run to its end.
+func startSignalHandler() {
+	ch := make(chan os.Signal, 8)
 	signal.Notify(ch, terminationSignals()...)
-	earlySig = ch
 	go func() {
-		if _, ok := <-ch; !ok {
-			return
+		for sig := range ch {
+			if sig != syscall.SIGPIPE {
+				stopRun(sig.String())
+				continue
+			}
+			go func() { // its write can block, and Ctrl-C must still work then
+				if outputGone() {
+					stopRun("nobody reads its output any more")
+				}
+			}()
 		}
-		runExitCleanups()
-		if holdsRunLock {
-			releaseRunLock()
-		}
-		os.Exit(1)
 	}()
 }
 
-// stopEarlySignalHandler stops the early handler before another handler is
-// installed, so two handlers never race to exit.
-func stopEarlySignalHandler() {
-	earlySigMu.Lock()
-	defer earlySigMu.Unlock()
-	if earlySig != nil {
-		signal.Stop(earlySig)
-		close(earlySig)
-		earlySig = nil
+// gzipToStdout is set when this process itself writes the bundle to stdout.
+var gzipToStdout atomic.Bool
+
+// outputGone reports, after a SIGPIPE, whether stdout or stderr has lost its
+// reader. The only other pipe is the input of xz: when xz dies, the run goes
+// on and finishBundle returns the error of xz.
+func outputGone() bool {
+	if gzipToStdout.Load() {
+		return true
 	}
+	_, err := fmt.Fprintln(os.Stderr, "[WARN]  xz has ended early, the bundle will be incomplete")
+	return err != nil
+}
+
+// watchStdin stops the run when stdin is closed. The host that collects from
+// this node holds it open, so this also works when it gets no chance to clean
+// up here, for example when it is killed or its ssh session breaks.
+func watchStdin() {
+	_, _ = io.Copy(io.Discard, os.Stdin)
+	stopRun("the host that collects from this node is gone")
+}
+
+// stopRun stops the run before its end and says why.
+func stopRun(why string) {
+	cancelRun()
+	errorf("Stopping the run: %s", why)
+	exitProcess(1)
 }
 
 // traceWindowEnd is the end of the trace window when no --end-time was given:
@@ -4162,6 +5094,10 @@ func sshArgs() []string {
 		"-o", "ConnectTimeout=30",
 		"-o", "BatchMode=yes",
 		"-o", "LogLevel=ERROR",
+		// ssh ends 2 minutes after the host has vanished, instead of waiting
+		// for hours.
+		"-o", "ServerAliveInterval=15",
+		"-o", "ServerAliveCountMax=8",
 		"-o", "User=" + sshUser(),
 	}
 }
@@ -4179,7 +5115,7 @@ func probeSSHAccess(host string) error {
 		"-o", "User=" + sshUser(),
 		sshTarget(host), "true",
 	}
-	out, err := exec.Command("ssh", args...).CombinedOutput()
+	out, err := sshOutput("ssh", args...)
 	if err != nil {
 		msg := strings.TrimSpace(string(out))
 		if msg != "" {
@@ -4188,6 +5124,13 @@ func probeSSHAccess(host string) error {
 		return err
 	}
 	return nil
+}
+
+// sshOutput runs ssh or scp until it ends or the run is stopped.
+func sshOutput(name string, args ...string) (out []byte, err error) {
+	cmd := groupCommand(runCtx, name, args...)
+	step(func() { out, err = cmd.CombinedOutput() })
+	return out, commandError(err)
 }
 
 // remoteBinPath returns the path used for the self-deployed binary on remote hosts.
@@ -4230,6 +5173,16 @@ func remoteNeedsSudo() bool {
 func maybeRemoteSudo(cmd string) string {
 	if remoteNeedsSudo() {
 		return "sudo " + cmd
+	}
+	return cmd
+}
+
+// maybeRemoteSudoShell is maybeRemoteSudo for a cmd with globs in wlcBaseDir:
+// a root shell expands them, because the SSH user may not be able to read it.
+// cmd must not contain double quotes.
+func maybeRemoteSudoShell(cmd string) string {
+	if remoteNeedsSudo() {
+		return `sudo sh -c "` + cmd + `"`
 	}
 	return cmd
 }
@@ -4362,8 +5315,28 @@ func addRawFileToArchive(tw *tar.Writer, destPath, srcPath string) error {
 	if err := tw.WriteHeader(hdr); err != nil {
 		return err
 	}
-	_, err = io.Copy(tw, f)
-	return err
+	return copyEntry(tw, f, fi.Size())
+}
+
+// copyEntry copies the size bytes of an entry from r to tw. If r ends early,
+// the rest is filled with zeros, because otherwise every later entry of the
+// bundle would be lost too, and the error of r is returned.
+func copyEntry(tw *tar.Writer, r io.Reader, size int64) error {
+	n, err := io.CopyN(tw, r, size)
+	if err == nil {
+		return nil
+	}
+	if _, fillErr := io.CopyN(tw, zeroReader{}, size-n); fillErr != nil {
+		return fillErr
+	}
+	return fmt.Errorf("only %d of %d bytes could be read, the rest is filled with zeros: %w", n, size, err)
+}
+
+type zeroReader struct{}
+
+func (zeroReader) Read(p []byte) (int, error) {
+	clear(p)
+	return len(p), nil
 }
 
 var (
@@ -4372,6 +5345,7 @@ var (
 	reExtractorUnparsed   = regexp.MustCompile(`(?m): (\d+) skipped \(parse\)`)
 	reExtractorDirWarning = regexp.MustCompile(`(?m)^warning: cannot read trace directory .*$`)
 	reExtractorShardGlob  = regexp.MustCompile(`(?m): (\d+) files match glob \*\.shard\s*$`)
+	reExtractorWindow     = regexp.MustCompile(`(?m)^verbose: (.*): time range .*: (\d+) in-range \+ (\d+) prev-per-group = `)
 	reExtractorParseSkip  = regexp.MustCompile(`(?m)^verbose: (.*): (\d+) skipped \(parse\)`)
 )
 
@@ -4404,6 +5378,65 @@ func parseExtractorOutput(out string, r *TraceResult) (shardsSeen, shardsUnparse
 		r.Reason = m
 	}
 	return shardsSeen, shardsUnparsed
+}
+
+// traceShardLength is how long WEKA writes to one shard.
+const traceShardLength = 15 * time.Minute
+
+// checkTraceWindow sets the status to partial if the collected shards show that
+// data for the window is missing. The extractor always adds the last shard of
+// each group from before the window, because it may reach into it.
+func checkTraceWindow(out string, from time.Time, tmpDir string, r *TraceResult) {
+	for _, m := range reExtractorWindow.FindAllStringSubmatch(out, -1) {
+		if strings.HasSuffix(m[1], "/histograms") {
+			continue
+		}
+		in, _ := strconv.Atoi(m[2])
+		r.InWindow = &in
+		if in > 0 {
+			if m[3] == "0" {
+				r.Status = "partial"
+				r.Reason = "no trace data from before the window, its beginning may be missing"
+			}
+			return
+		}
+		if last := newestShard(tmpDir, r.Archives); !last.IsZero() && last.Add(traceShardLength).Before(from) {
+			r.Status = "partial"
+			r.Reason = "no trace data for the window, the newest shard is from " + last.UTC().Format(time.RFC3339)
+		}
+		return
+	}
+}
+
+// newestShard returns the time of the newest shard in trace_extractor's
+// archives, or the zero time if that cannot be read. It is the time of the last
+// write, or of the first one if the trace dumper was stopped while it wrote.
+func newestShard(dir string, archives []string) (newest time.Time) {
+	for _, name := range archives {
+		f, err := os.Open(filepath.Join(dir, name))
+		if err != nil {
+			return time.Time{}
+		}
+		defer f.Close()
+		gr, err := gzip.NewReader(f)
+		if err != nil {
+			return time.Time{}
+		}
+		tr := tar.NewReader(gr)
+		for {
+			hdr, err := tr.Next()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				return time.Time{}
+			}
+			if strings.Contains(hdr.Name, "/shards/") && hdr.ModTime.After(newest) {
+				newest = hdr.ModTime
+			}
+		}
+	}
+	return newest
 }
 
 // traceResultLine renders a TraceResult as one summary line.
@@ -4481,7 +5514,20 @@ func runTraceExtractor(tw *tar.Writer, archiveRoot, pathHostname string, from, t
 		res.To = end.UTC().Format(time.RFC3339)
 	}
 
-	tmpDir, err := os.MkdirTemp("", "wlc-traces-*")
+	if low := lowTempSpace(); low != "" {
+		warnf("[traces] not collected: %s", low)
+		res.Status = "failed"
+		res.Reason = low
+		return res
+	}
+	// Several hundred MB per node, so an interrupted run must remove it.
+	var tmpDir string
+	var err error
+	step(func() {
+		if tmpDir, err = os.MkdirTemp("", "wlc-traces-*"); err == nil {
+			addExitCleanup(func() { os.RemoveAll(tmpDir) })
+		}
+	})
 	if err != nil {
 		warnf("[traces] could not create temp dir: %v", err)
 		res.Status = "failed"
@@ -4491,35 +5537,15 @@ func runTraceExtractor(tw *tar.Writer, archiveRoot, pathHostname string, from, t
 	defer os.RemoveAll(tmpDir)
 
 	logf("[traces] running trace_extractor %s", displayArgs(args))
-	ctx, cancel := context.WithTimeout(context.Background(), traceTimeout)
+	ctx, cancel := context.WithTimeout(runCtx, traceTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, resolvedTraceExtractorPath, args...)
+	cmd := groupCommand(ctx, resolvedTraceExtractorPath, args...)
 	cmd.Dir = tmpDir
-	cmd.WaitDelay = 10 * time.Second
-	// If the run is interrupted or terminated (Ctrl-C, the orchestrator's
-	// pkill, timeout(1)), stop the extractor and remove its partial output:
-	// several hundred MB per node otherwise stay in $TMPDIR. A plain kill
-	// would orphan the extractor, still writing into the removed directory.
-	var procMu sync.Mutex
-	var proc *os.Process
-	addExitCleanup(func() {
-		procMu.Lock()
-		if proc != nil {
-			_ = proc.Kill()
-		}
-		procMu.Unlock()
-		os.RemoveAll(tmpDir)
-	})
 	var outBuf bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &outBuf, &outBuf
 	start := time.Now()
-	runErr := cmd.Start()
-	if runErr == nil {
-		procMu.Lock()
-		proc = cmd.Process
-		procMu.Unlock()
-		runErr = cmd.Wait()
-	}
+	var runErr error
+	step(func() { runErr = cmd.Run() })
 	out := outBuf.Bytes()
 	res.Duration = time.Since(start).Round(time.Second).String()
 	shardFilesSeen, shardFilesUnparsed := parseExtractorOutput(string(out), res)
@@ -4539,11 +5565,14 @@ func runTraceExtractor(tw *tar.Writer, archiveRoot, pathHostname string, from, t
 		}
 		res.Reason = runErr.Error()
 		if l := lastNonEmptyLine(string(out)); l != "" {
-			res.Reason += ": " + l
+			res.Reason += ": " + redactText(l)
 		}
 		exitDesc = runErr.Error()
 	}
 	if res.Status != "" {
+		if low := lowTempSpace(); low != "" {
+			res.Reason += " (" + low + ")"
+		}
 		// Nothing was added to the bundle: report no shards, and say how
 		// many the extractor had selected (explains most timeouts).
 		if res.Shards > 0 {
@@ -4618,6 +5647,10 @@ func runTraceExtractor(tw *tar.Writer, archiveRoot, pathHostname string, from, t
 	default:
 		res.Status = "ok"
 		logf("[traces] %d shards, %d histogram files in %s", res.Shards, res.Histograms, res.Duration)
+		checkTraceWindow(string(out), from, tmpDir, res)
+		if res.Status != "ok" {
+			warnf("[traces] %s: %s", res.Status, res.Reason)
+		}
 	}
 	if res.UnparsedFiles > 0 {
 		warnf("[traces] %d trace file(s) had names trace_extractor could not parse and were skipped (see traces/extractor.log)", res.UnparsedFiles)
@@ -4630,25 +5663,29 @@ func runTraceExtractor(tw *tar.Writer, archiveRoot, pathHostname string, from, t
 // users SCP directly. The suffix is appended to the /tmp staging name to keep
 // concurrent deploys of different files from colliding.
 func scpFileToRemote(target, localPath, remotePath string) error {
-	if !remoteNeedsSudo() {
-		scpArgs := append(sshArgs(), localPath, scpRemote(target, remotePath))
-		if out, err := exec.Command("scp", scpArgs...).CombinedOutput(); err != nil {
-			return fmt.Errorf("scp: %v: %s", err, strings.TrimSpace(string(out)))
-		}
-		return nil
+	dest := remotePath
+	if remoteNeedsSudo() {
+		dest = fmt.Sprintf("%s-%s", remoteDeployPrefix(), filepath.Base(remotePath))
 	}
-	// Non-root: SCP to /tmp, then sudo-move and chmod.
-	tmpRemote := fmt.Sprintf("/tmp/wlc-deploy-%d-%s", os.Getpid(), filepath.Base(remotePath))
-	scpArgs := append(sshArgs(), localPath, scpRemote(target, tmpRemote))
-	if out, err := exec.Command("scp", scpArgs...).CombinedOutput(); err != nil {
+	if out, err := sshOutput("scp", append(sshArgs(), localPath, scpRemote(target, dest))...); err != nil {
+		_, _ = sshOutput("ssh", append(sshArgs(), target, "rm -f "+dest)...)
 		return fmt.Errorf("scp: %v: %s", err, strings.TrimSpace(string(out)))
 	}
-	installCmd := fmt.Sprintf("sudo mv %s %s && sudo chmod +x %s", tmpRemote, remotePath, remotePath)
-	if out, err := exec.Command("ssh", append(sshArgs(), target, installCmd)...).CombinedOutput(); err != nil {
-		exec.Command("ssh", append(sshArgs(), target, "rm -f "+tmpRemote)...).Run() //nolint
+	if dest == remotePath {
+		return nil
+	}
+	installCmd := fmt.Sprintf("sudo mv %s %s && sudo chmod +x %s", dest, remotePath, remotePath)
+	if out, err := sshOutput("ssh", append(sshArgs(), target, installCmd)...); err != nil {
+		_, _ = sshOutput("ssh", append(sshArgs(), target, "rm -f "+dest)...)
 		return fmt.Errorf("install %s: %v: %s", remotePath, err, strings.TrimSpace(string(out)))
 	}
 	return nil
+}
+
+// remoteDeployPrefix is the start of the names under which a non-root ssh user
+// copies files to a node.
+func remoteDeployPrefix() string {
+	return fmt.Sprintf("/tmp/wlc-deploy-%d", os.Getpid())
 }
 
 // deployToHost copies the running binary to a remote host via SCP.
@@ -4660,11 +5697,13 @@ func deployToHost(host, selfPath string) error {
 	remoteBin := remoteBinPath()
 
 	mkdirArgs := append(sshArgs(), target, maybeRemoteSudo("mkdir -p "+wlcBaseDir))
-	if out, err := exec.Command("ssh", mkdirArgs...).CombinedOutput(); err != nil {
+	if out, err := sshOutput("ssh", mkdirArgs...); err != nil {
 		return fmt.Errorf("mkdir %s: %v: %s", wlcBaseDir, err, strings.TrimSpace(string(out)))
 	}
 
+	activeRemoteHosts.Store(host, remoteBin)
 	if err := scpFileToRemote(target, selfPath, remoteBin); err != nil {
+		activeRemoteHosts.Delete(host)
 		return err
 	}
 
@@ -4799,26 +5838,81 @@ func deployFailureResults(hosts []string, failed map[string]string) []HostResult
 	return out
 }
 
-// remoteKillCommand builds the Ctrl-C cleanup run on each active host: kill
-// the deployed wlc (and trace_extractor) and remove them. Every name is
-// written in pkillSelfSafePattern form (the rm paths as shell globs), so the
-// pkill cannot match the cleanup shell's own command line and the rm runs.
+// remoteKillCommand builds the cleanup that is run on each active host: stop
+// the deployed wlc (and trace_extractor), wait until they are gone and remove
+// what the deploy has copied. It fails if one is still running after 20 s, or if
+// the host has no pkill.
+// Every name is written in pkillSelfSafePattern form (the rm paths as shell
+// globs), so the pkill cannot match the cleanup shell's own command line.
 func remoteKillCommand(remoteBin string) string {
 	// "( |$)" anchors the end of the name so ...-123 does not match ...-1234.
-	files := pkillSelfSafePattern(remoteBin)
-	kill := maybeRemoteSudo("pkill -f '"+pkillSelfSafePattern(filepath.Base(remoteBin))+"( |$)'") + " 2>/dev/null"
+	procs := pkillSelfSafePattern(filepath.Base(remoteBin)) + "( |$)"
+	// The copies in /tmp first: an unfinished install can still move one.
+	files := remoteDeployPrefix() + "-* " + pkillSelfSafePattern(remoteBin)
 	if collectTraces && resolvedTraceExtractorPath != "" {
 		te := pkillSelfSafePattern(remoteTraceExtractorPath())
+		procs += "|" + te + "( |$)"
 		files += " " + te
-		kill += "; " + maybeRemoteSudo("pkill -f '"+te+"( |$)'") + " 2>/dev/null"
 	}
-	// The [x]name globs must be expanded by a shell that can read wlcBaseDir,
-	// so with sudo the rm runs in a root shell.
-	rm := "rm -f " + files
+	args := []string{"sh", "-c", fmt.Sprintf(`p='%[1]s'; command -v pkill >/dev/null || { rm -f %[2]s; echo "no pkill on this host"; exit 1; }; `+
+		`pkill -f "$p"; n=40; `+
+		`while [ $n -gt 0 ] && pgrep -f "$p" >/dev/null; do sleep 0.5; n=$((n-1)); done; `+
+		`rm -f %[2]s; if pgrep -f "$p" >/dev/null; then echo "still running"; exit 1; fi`, procs, files)}
 	if remoteNeedsSudo() {
-		rm = `sudo sh -c "` + rm + `"`
+		args = append([]string{"sudo"}, args...)
 	}
-	return kill + "; " + rm + "; true"
+	return shellJoin(args)
+}
+
+// remoteCleanupLimit bounds the cleanup of one host.
+const remoteCleanupLimit = time.Minute
+
+// cleanRemoteHosts runs cleanRemoteHost for every active host.
+func cleanRemoteHosts() {
+	var hosts []string
+	activeRemoteHosts.Range(func(k, _ interface{}) bool {
+		hosts = append(hosts, k.(string))
+		return true
+	})
+	if len(hosts) > 0 && runCtx.Err() != nil {
+		logf("Cleaning up %d host(s), this can take up to %s", len(hosts), remoteCleanupLimit)
+	}
+	var wg sync.WaitGroup
+	for _, host := range hosts {
+		host := host
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			cleanRemoteHost(host)
+		}()
+	}
+	wg.Wait()
+}
+
+// cleanRemoteHost runs remoteKillCommand on host and says so if it failed. It
+// does not depend on runCtx.
+func cleanRemoteHost(host string) {
+	ctx, cancel := context.WithTimeout(context.Background(), remoteCleanupLimit)
+	defer cancel()
+	var out []byte
+	var err error
+	// Twice, because a second Ctrl-C can hit an ssh that is just being started
+	// and does not have its own process group yet.
+	for try := 0; try < 2; try++ {
+		cmd := groupCommand(ctx, "ssh", append(sshArgs(), sshTarget(host), remoteKillCommand(remoteBinPath()))...)
+		out, err = cmd.CombinedOutput()
+		if cmd.ProcessState.ExitCode() != -1 || ctx.Err() != nil { // -1: killed by a signal
+			break
+		}
+	}
+	activeRemoteHosts.Delete(host)
+	err = commandError(err)
+	if ctx.Err() != nil {
+		err = fmt.Errorf("no answer within %s", remoteCleanupLimit)
+	}
+	if err != nil {
+		errorf("[%s] could not be cleaned up, a collector may still run there: %v: %s", host, err, lastNonEmptyLine(string(out)))
+	}
 }
 
 // tracesEnabledForHost reports whether the remote run on host should collect
@@ -4885,69 +5979,57 @@ func remoteShellCommand(host, remoteBin, collectionCmd string, timeout time.Dura
 		}
 	}
 	return fmt.Sprintf(
-		"%s; trap '%s' EXIT; timeout %d %s",
+		"%s; trap '%s' EXIT; %s",
 		chmodSetup,
 		maybeRemoteSudo(cleanup),
-		int(timeout.Seconds()),
-		maybeRemoteSudo(collectionCmd),
+		// sudo in front: timeout(1) of a normal user cannot stop a root process.
+		maybeRemoteSudo(fmt.Sprintf("timeout -k 60 %d %s", int(timeout.Seconds()), collectionCmd)),
 	)
 }
 
 // collectFromHost SSHs into a host, runs weka-log-collector --local (binary already
 // deployed by deployAll), streams the tar.gz back, then removes the deployed binary on exit.
 // The caller prints start/completion lines with progress counters; this function is silent.
-func collectFromHost(host, displayName, selfPath, profile string, from, to time.Time, sshTimeout time.Duration, containerNames []string) HostResult {
+func collectFromHost(host, displayName, selfPath, profile string, from, to time.Time, cmdTimeout time.Duration, containerNames []string) HostResult {
 	result := HostResult{Host: host}
 	if displayName == "" {
 		displayName = host
 	}
 
-	sshTarget := sshTarget(host)
 	remoteBin := remoteBinPath()
-
-	// Register this host as active so the signal handler can kill it on interrupt.
-	activeRemoteHosts.Store(host, remoteBin)
-	defer activeRemoteHosts.Delete(host)
 
 	// ── build the remote command ───────────────────────────────────────────
 	// trap cleans up the binary even if collection fails or connection drops.
 	// timeout kills the process if it exceeds the SSH timeout, preventing orphans
 	// when the orchestrator can no longer wait (e.g. after SSH connection drops).
 	// --node-only skips cluster-wide commands (run once by the orchestrator locally).
-	sshTimeout, remoteShellCmd := collectRemoteCommand(host, remoteBin, profile, from, to, containerNames, sshTimeout)
+	sshTimeout, remoteShellCmd := collectRemoteCommand(host, remoteBin, profile, from, to, containerNames, cmdTimeout)
 
 	// ── run collection via SSH, streaming output to a temp file ──────────
 	// Streaming to disk (not RAM) prevents accumulating 200-400 MB per host
 	// in memory simultaneously when collecting a large cluster in parallel.
-	tmpFile, err := os.CreateTemp("", "wlc-host-*.tar.gz")
+	var tmpFile *os.File
+	var err error
+	step(func() {
+		if tmpFile, err = os.CreateTemp("", "wlc-host-*.tar.gz"); err == nil {
+			result.keep = removeOnInterrupt(tmpFile.Name())
+		}
+	})
 	if err != nil {
 		result.Err = fmt.Errorf("create temp file: %w", err)
 		return result
 	}
 	tmpPath := tmpFile.Name()
 
-	var stderrBuf bytes.Buffer
-	sshCmd := exec.Command("ssh", append(sshArgs(), sshTarget, remoteShellCmd)...)
-	sshCmd.Stdout = tmpFile
-	sshCmd.Stderr = &stderrBuf
-	runErr := sshCmd.Run()
+	stderr, runErr := runOnNode(host, remoteShellCmd, sshTimeout, tmpFile)
 	tmpFile.Close()
 
 	if runErr != nil {
+		low := lowTempSpace() // before the partial archive is gone
 		os.Remove(tmpPath)
-		if exitErr, ok := runErr.(*exec.ExitError); ok {
-			exitCode := exitErr.ExitCode()
-			errMsg := strings.TrimSpace(stderrBuf.String())
-			if exitCode == 124 {
-				result.Err = fmt.Errorf("timed out after %s — collection took too long", sshTimeout)
-			} else if exitCode == 137 {
-				result.Err = fmt.Errorf("process killed (OOM) on remote host — try --start-time to reduce collection size: %s", remoteErrorSummary(errMsg))
-			} else {
-				result.Err = remoteFailure(exitCode, errMsg)
-			}
-			result.Stderr = errMsg
-		} else {
-			result.Err = fmt.Errorf("SSH error: %v", runErr)
+		result.Err, result.Stderr = runErr, stderr
+		if low != "" {
+			result.Err = fmt.Errorf("%s on this host: %w", low, result.Err)
 		}
 		return result
 	}
@@ -4974,6 +6056,9 @@ func nodeDisplay(n clusterNode) string {
 	return n.IP
 }
 
+// wekaQueryTimeout bounds the weka commands whose output only steers the run.
+const wekaQueryTimeout = 2 * time.Minute
+
 // discoverClusterNodes discovers Weka cluster hosts by issuing four separate
 // clean 2-field queries (id,ips  id,hostname  id,status  id,mode), joining
 // the results by container ID, aggregating containers per hostname, and
@@ -4986,13 +6071,16 @@ func nodeDisplay(n clusterNode) string {
 // code did not recognise.
 //
 // If includeClients is true, client-mode hosts are included alongside backends.
-func discoverClusterNodes(includeClients bool) ([]clusterNode, error) {
+// Hosts without an UP container are returned in down, under the same condition.
+func discoverClusterNodes(includeClients bool) (nodes, down []clusterNode, err error) {
+	if wekaLoginMissing() {
+		return nil, nil, errors.New(skipNoLogin)
+	}
 	// Helper: run a 2-field query and return map[containerID]value.
 	query2 := func(col string) (map[int]string, error) {
-		out, err := exec.Command("weka", "cluster", "container",
-			"--no-header", "--output", "id,"+col).Output()
-		if err != nil {
-			return nil, err
+		res, out := runCommand(CommandSpec{Name: "container " + col, Cmd: "weka cluster container --no-header --output id," + col}, wekaQueryTimeout)
+		if res.Error != "" {
+			return nil, errors.New(truncateCmdError(res.Error))
 		}
 		m := map[int]string{}
 		for _, line := range strings.Split(string(out), "\n") {
@@ -5012,10 +6100,7 @@ func discoverClusterNodes(includeClients bool) ([]clusterNode, error) {
 	// id,ips: first IP for each container (take everything up to first comma).
 	ipsOut, err := query2("ips")
 	if err != nil {
-		if exitErr, ok := err.(*exec.ExitError); ok && exitErr.ExitCode() == 41 {
-			return nil, fmt.Errorf("weka cluster container requires authentication — run 'weka user login' first")
-		}
-		return nil, fmt.Errorf("weka cluster container failed: %v", err)
+		return nil, nil, fmt.Errorf("weka cluster container failed: %v", err)
 	}
 	hostOut, _ := query2("hostname") // best-effort
 	statusOut, _ := query2("status") // best-effort; missing → treated as UP
@@ -5032,6 +6117,9 @@ func discoverClusterNodes(includeClients bool) ([]clusterNode, error) {
 		allIDs = append(allIDs, id)
 	}
 	sort.Ints(allIDs)
+	if len(allIDs) == 0 {
+		return nil, nil, errors.New("weka cluster container listed no containers")
+	}
 
 	// Aggregate containers per hostname (fall back to IP when hostname unknown).
 	type hostEntry struct {
@@ -5077,12 +6165,8 @@ func discoverClusterNodes(includeClients bool) ([]clusterNode, error) {
 		}
 	}
 
-	// Build clusterNode list, filtered by UP status and mode.
-	var nodes []clusterNode
+	// Build the clusterNode lists, filtered by mode.
 	for _, e := range byHost {
-		if !e.hasUp {
-			continue // skip hosts with no UP containers (dead / repurposed nodes)
-		}
 		// A host is client-only when it has no backend/compute/drives/frontend
 		// containers. Weka v4.x backend nodes run a "client" container alongside
 		// their backend containers, so the presence of any non-client container
@@ -5095,17 +6179,44 @@ func discoverClusterNodes(includeClients bool) ([]clusterNode, error) {
 			continue
 		}
 		sort.Ints(e.ids)
-		nodes = append(nodes, clusterNode{
+		n := clusterNode{
 			ID:       e.ids[0],
 			IDs:      e.ids,
 			IP:       e.ip,
 			Mode:     mode,
 			Hostname: e.hostname,
-		})
+		}
+		if e.hasUp {
+			nodes = append(nodes, n)
+		} else {
+			down = append(down, n) // dead or repurposed
+		}
 	}
-	sort.Slice(nodes, func(i, j int) bool { return nodes[i].IP < nodes[j].IP })
-	return nodes, nil
+	for _, l := range [][]clusterNode{nodes, down} {
+		sort.Slice(l, func(i, j int) bool { return l[i].IP < l[j].IP })
+	}
+	return nodes, down, nil
 }
+
+// skippedDownHosts are the hosts that a cluster run leaves out because none of
+// their containers is UP. Set once in main, for the end of the run.
+var skippedDownHosts []string
+
+// downHostsText says how many skippedDownHosts there are and names the first
+// ones, or returns "".
+func downHostsText() string {
+	names, more := skippedDownHosts, ""
+	if len(names) == 0 {
+		return ""
+	}
+	if len(names) > 10 {
+		names, more = names[:10], fmt.Sprintf(" and %d more", len(names)-10)
+	}
+	return fmt.Sprintf("%d host(s) without a container that is UP: %s%s", len(skippedDownHosts), strings.Join(names, ", "), more)
+}
+
+// clusterFallbackReason says why a cluster run collects only this host.
+var clusterFallbackReason string
 
 // filterNodesByContainerID returns only nodes that have at least one container
 // ID in the given set. A node may host multiple containers (drives0, compute0,
@@ -5135,9 +6246,11 @@ func filterNodesByContainerID(nodes []clusterNode, ids []int) []clusterNode {
 // Uses a separate --output id,container query — clean 2-field output, no parsing ambiguity.
 // Returns an empty map on failure; callers treat missing entries as "collect all".
 func resolveContainerNames(ids []int) map[int]string {
-	out, err := exec.Command("weka", "cluster", "container",
-		"--no-header", "--output", "id,container").Output()
-	if err != nil {
+	if wekaLoginMissing() {
+		return nil
+	}
+	res, out := runCommand(CommandSpec{Name: "container names", Cmd: "weka cluster container --no-header --output id,container"}, wekaQueryTimeout)
+	if res.Error != "" {
 		return nil
 	}
 	idSet := make(map[int]bool, len(ids))
@@ -5272,10 +6385,7 @@ func releaseRunLock() {
 }
 
 func getClusterName() string {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	out, err := exec.CommandContext(ctx, "weka", "status").Output()
-	if err == nil {
+	if res, out := wekaStatus(); res.Error == "" {
 		// Look for a line like:  "       cluster: CST-LTS (uuid)"
 		for _, line := range strings.Split(string(out), "\n") {
 			line = strings.TrimSpace(line)
@@ -5308,9 +6418,12 @@ func getClusterName() string {
 // daemon is active on at least one host. Returns the configured cloud URL so
 // the caller can distinguish Local Weka Home from Cloud Weka Home.
 func checkCloudEnabled() (cloudURL string, err error) {
-	out, runErr := exec.Command("weka", "cloud", "status").Output()
-	if runErr != nil {
-		return "", fmt.Errorf("could not check cloud status: %v", runErr)
+	if wekaLoginMissing() {
+		return "", fmt.Errorf("could not check cloud status: %s", skipNoLogin)
+	}
+	res, out := runCommand(CommandSpec{Name: "cloud status", Cmd: "weka cloud status"}, wekaQueryTimeout)
+	if res.Error != "" {
+		return "", fmt.Errorf("could not check cloud status: %s", truncateCmdError(res.Error))
 	}
 	var hasURL, isRegistered bool
 	totalHosts, disabledHosts := 0, 0
@@ -5473,6 +6586,38 @@ func validateUploadFile(path string) (string, error) {
 	return abs, nil
 }
 
+// stageArchive makes the archive reachable for all container uploaders: they
+// have /opt/weka/ bind-mounted, but not /tmp/. It puts a hard link into dir, or
+// a copy if dir is on another filesystem, and returns its path and a function
+// that removes it. An archive that is in dir already is used as it is.
+func stageArchive(archive, dir string, sessionID int64) (path string, unstage func()) {
+	name := filepath.Base(archive)
+	staged := filepath.Join(dir, name)
+	src, err := os.Stat(archive)
+	if there, statErr := os.Lstat(staged); statErr == nil {
+		if err == nil && os.SameFile(src, there) {
+			return staged, func() {}
+		}
+		// Another file of that name is not ours to replace.
+		staged = filepath.Join(dir, fmt.Sprintf("%d-%s", sessionID, name))
+	}
+	step(func() {
+		if err = os.Link(archive, staged); err == nil {
+			addExitCleanup(func() { os.Remove(staged) })
+		}
+	})
+	if err != nil {
+		if src != nil {
+			logf("Hard-link not possible (cross-filesystem), copying %d MB to %s...", src.Size()/(1024*1024), dir)
+		}
+		if err := copyPrivate(archive, staged); err != nil {
+			warnf("Could not stage archive under %s (%v); uploader may not be able to access it", dir, err)
+			return archive, func() {}
+		}
+	}
+	return staged, func() { os.Remove(staged) }
+}
+
 func uploadBundle(archivePath string, sessionID int64) error {
 	phase("Uploading to Weka Home")
 
@@ -5504,44 +6649,8 @@ func uploadBundle(archivePath string, sessionID int64) error {
 	hostname, _ := os.Hostname()
 	linkName := fmt.Sprintf("wlc:%d:%s:%s", sessionID, hostname, filename)
 
-	// Stage the file under /opt/weka/ so all container uploaders can reach it.
-	// Wekanode containers have /opt/weka/ bind-mounted but not /tmp/.
-	// Hard-link is instant; fall back to copy if cross-filesystem (tmpfs→ext4).
-	stagedPath := filepath.Join(supportDirs[0], "..", filename)
-	staged := false
-	if err := os.Link(absArchive, stagedPath); err == nil {
-		absArchive = stagedPath
-		staged = true
-		vlogf("Staged via hard-link: %s", stagedPath)
-	} else {
-		if i, e := os.Stat(absArchive); e == nil {
-			logf("Hard-link not possible (cross-filesystem), copying %d MB to /opt/weka/...", i.Size()/(1024*1024))
-		}
-		if copyErr := func() error {
-			src, err := os.Open(absArchive)
-			if err != nil {
-				return err
-			}
-			defer src.Close()
-			dst, err := os.Create(stagedPath)
-			if err != nil {
-				return err
-			}
-			defer dst.Close()
-			_, err = io.Copy(dst, src)
-			return err
-		}(); copyErr == nil {
-			absArchive = stagedPath
-			staged = true
-		} else {
-			warnf("Could not stage archive under /opt/weka/ (%v); uploader may not be able to access it", copyErr)
-		}
-	}
-	defer func() {
-		if staged {
-			os.Remove(stagedPath)
-		}
-	}()
+	absArchive, unstage := stageArchive(absArchive, filepath.Dir(supportDirs[0]), sessionID)
+	defer unstage()
 
 	info, _ := os.Stat(absArchive)
 	var sizeMB int64
@@ -5549,22 +6658,6 @@ func uploadBundle(archivePath string, sessionID int64) error {
 		sizeMB = info.Size() / (1024 * 1024)
 	}
 	estMins := sizeMB / 30
-
-	// Track the currently active symlink for signal cleanup.
-	var mu sync.Mutex
-	var activeLinkPath string
-	setActive := func(p string) { mu.Lock(); activeLinkPath = p; mu.Unlock() }
-	getActive := func() string { mu.Lock(); defer mu.Unlock(); return activeLinkPath }
-
-	linkCleanup := func() {
-		if lp := getActive(); lp != "" {
-			os.Remove(lp)
-		}
-		if staged {
-			os.Remove(stagedPath)
-		}
-	}
-	defer uploadSignalSetup(linkCleanup)()
 
 	// A healthy uploader picks up inotify events nearly immediately and moves
 	// the symlink to .uploaded/ when done. Allow at least 5 min per container
@@ -5584,11 +6677,15 @@ func uploadBundle(archivePath string, sessionID int64) error {
 		linkPath := filepath.Join(supportDir, linkName)
 		uploadedPath := filepath.Join(supportDir, ".uploaded", linkName)
 
-		if err := os.Symlink(absArchive, linkPath); err != nil {
+		step(func() {
+			if err = os.Symlink(absArchive, linkPath); err == nil {
+				addExitCleanup(func() { os.Remove(linkPath); os.Remove(uploadedPath) })
+			}
+		})
+		if err != nil {
 			warnf("Could not create symlink in %s: %v", supportDir, err)
 			continue
 		}
-		setActive(linkPath)
 
 		logf("Queued %s (%d MB) in %s", filename, sizeMB, supportDir)
 		if i == 0 {
@@ -5604,14 +6701,13 @@ func uploadBundle(archivePath string, sessionID int64) error {
 		for time.Now().Before(overallDeadline) {
 			time.Sleep(3 * time.Second)
 
-			if _, err := os.Stat(uploadedPath); err == nil {
+			step(func() { // or the symlink could be gone because of an interrupt
+				_, movedErr := os.Stat(uploadedPath)
+				_, linkErr := os.Lstat(linkPath)
+				success = movedErr == nil || os.IsNotExist(linkErr)
+			})
+			if success {
 				logf("Upload complete (%.0fs)", time.Since(start).Seconds())
-				success = true
-				break
-			}
-			if _, err := os.Lstat(linkPath); os.IsNotExist(err) {
-				logf("Upload complete (%.0fs)", time.Since(start).Seconds())
-				success = true
 				break
 			}
 
@@ -5629,7 +6725,6 @@ func uploadBundle(archivePath string, sessionID int64) error {
 			}
 		}
 
-		setActive("")
 		if _, err := os.Lstat(linkPath); err == nil {
 			os.Remove(linkPath)
 		}
@@ -5645,6 +6740,10 @@ func uploadBundle(archivePath string, sessionID int64) error {
 	return fmt.Errorf("upload failed — no weka uploader processed the file; check 'weka cloud status'")
 }
 
+// k8sUploadPoll is how often the pod is asked if the upload is done, and
+// k8sUploadMinWait how long at least before giving up.
+var k8sUploadPoll, k8sUploadMinWait = 5 * time.Second, 10 * time.Minute
+
 // uploadK8sBundle uploads the collected archive to Weka Home by exec-ing into a
 // compute pod and using the weka uploader daemon that runs inside it.
 //
@@ -5656,6 +6755,8 @@ func uploadBundle(archivePath string, sessionID int64) error {
 //  4. Finds the support directory (e.g. /opt/weka/drives0/support) in the pod.
 //  5. Creates the wlc:<id>:<host>:<file> symlink the uploader expects.
 //  6. Polls until the uploader moves the symlink to .uploaded/ or removes it.
+//
+// Whatever happens, the archive and the symlink are removed from the pod.
 func uploadK8sBundle(kc *kubectlRunner, clusterNS, archivePath string) error {
 	phase("Uploading to Weka Home (via K8s pod)")
 
@@ -5717,10 +6818,20 @@ func uploadK8sBundle(kc *kubectlRunner, clusterNS, archivePath string) error {
 	// 3. Find the support directory inside the pod.
 	findOut, err := kc.execInPod(clusterNS, computePod, "",
 		"find", "/opt/weka", "-maxdepth", "4", "-name", "support", "-type", "d")
-	if err != nil || len(strings.TrimSpace(string(findOut))) == 0 {
+	if err != nil {
+		return fmt.Errorf("find the support directory in pod %s: %w", computePod, err)
+	}
+	supportDir := ""
+	for _, line := range strings.Split(string(findOut), "\n") {
+		// Not the line in which kubectl names the container it has chosen.
+		if line = strings.TrimSpace(line); strings.HasPrefix(line, "/opt/weka/") {
+			supportDir = line
+			break
+		}
+	}
+	if supportDir == "" {
 		return fmt.Errorf("no support directory found in pod %s under /opt/weka", computePod)
 	}
-	supportDir := strings.TrimSpace(strings.SplitN(string(findOut), "\n", 2)[0])
 	logf("  Support dir: %s", supportDir)
 
 	// 4. Stream archive into the pod under /opt/weka/ (one level above support/).
@@ -5736,22 +6847,28 @@ func uploadK8sBundle(kc *kubectlRunner, clusterNS, archivePath string) error {
 	if info != nil {
 		sizeMB = info.Size() / (1024 * 1024)
 	}
-	logf("  Transferring archive (%d MB) to pod...", sizeMB)
-	if err := kc.copyFileToPod(clusterNS, computePod, archivePath, podArchivePath); err != nil {
-		return fmt.Errorf("transfer archive to pod: %w", err)
-	}
-	// Always clean up the copied archive from the pod.
-	defer func() {
-		kc.execInPod(clusterNS, computePod, "", "rm", "-f", podArchivePath) //nolint:errcheck
-	}()
-
-	// 5. Create the wlc symlink in the support directory.
 	sessionID := time.Now().UnixNano()
 	hostname, _ := os.Hostname()
 	linkName := fmt.Sprintf("wlc:%d:%s:%s", sessionID, hostname, filename)
 	linkPath := supportDir + "/" + linkName
 	uploadedPath := supportDir + "/.uploaded/" + linkName
 
+	// Registered before the copy, so that an interrupted one is removed too.
+	cleanup := sync.OnceFunc(func() {
+		if _, err := kc.runIn(context.Background(), time.Minute, nil, "exec", computePod, "-n", clusterNS, "--",
+			"rm", "-f", linkPath, uploadedPath, podArchivePath); err != nil {
+			errorf("Could not remove %s from pod %s/%s, remove it by hand: %v", podArchivePath, clusterNS, computePod, err)
+		}
+	})
+	addExitCleanup(cleanup)
+	defer cleanup()
+
+	logf("  Transferring archive (%d MB) to pod...", sizeMB)
+	if err := kc.copyFileToPod(clusterNS, computePod, archivePath, podArchivePath); err != nil {
+		return fmt.Errorf("transfer archive to pod: %w", err)
+	}
+
+	// 5. Create the wlc symlink in the support directory.
 	if _, err := kc.execInPod(clusterNS, computePod, "", "ln", "-s", podArchivePath, linkPath); err != nil {
 		return fmt.Errorf("create upload symlink in pod: %w", err)
 	}
@@ -5759,23 +6876,22 @@ func uploadK8sBundle(kc *kubectlRunner, clusterNS, archivePath string) error {
 	estMins := sizeMB / 30
 	logf("  Queued %s (%d MB) — waiting for weka uploader (speed varies; ~%d min at 0.5 MB/s)...", filename, sizeMB, estMins)
 
-	// 6. Poll until the uploader daemon signals completion.
-	perDirTimeout := time.Duration(max(600, sizeMB*4)) * time.Second
+	// 6. Poll until the uploader daemon signals completion: it moves the link to
+	// .uploaded/ or removes it. Only the pod's own answer counts, because kubectl
+	// also fails when the API server or the connection does.
+	check := fmt.Sprintf("if test -e %s; then echo UPLOADED; elif test -L %s; then echo WAITING; else echo REMOVED; fi",
+		shellQuote(uploadedPath), shellQuote(linkPath))
+	maxWait := max(k8sUploadMinWait, time.Duration(sizeMB*4)*time.Second)
 	start := time.Now()
 	lastLog := start
-	deadline := start.Add(perDirTimeout)
+	var lastErr error
+	for time.Since(start) < maxWait {
+		time.Sleep(k8sUploadPoll)
 
-	for time.Now().Before(deadline) {
-		time.Sleep(5 * time.Second)
-
-		// .uploaded/<linkName> appears when the uploader finishes.
-		if _, err := kc.execInPod(clusterNS, computePod, "", "test", "-e", uploadedPath); err == nil {
-			logf("  Upload complete (%.0fs)", time.Since(start).Seconds())
-			kc.execInPod(clusterNS, computePod, "", "rm", "-f", uploadedPath) //nolint:errcheck
-			return nil
-		}
-		// Uploader may also simply remove the symlink when done.
-		if _, err := kc.execInPod(clusterNS, computePod, "", "test", "-L", linkPath); err != nil {
+		var out []byte
+		out, lastErr = kc.execInPod(clusterNS, computePod, "", "sh", "-c", check)
+		if answer := strings.Fields(string(out)); lastErr == nil &&
+			(slices.Contains(answer, "UPLOADED") || slices.Contains(answer, "REMOVED")) {
 			logf("  Upload complete (%.0fs)", time.Since(start).Seconds())
 			return nil
 		}
@@ -5785,10 +6901,10 @@ func uploadK8sBundle(kc *kubectlRunner, clusterNS, archivePath string) error {
 			lastLog = time.Now()
 		}
 	}
-
-	// Timed out — clean up the symlink to stop the uploader from picking it up later.
-	kc.execInPod(clusterNS, computePod, "", "rm", "-f", linkPath) //nolint:errcheck
-	return fmt.Errorf("upload timed out after %v — check 'weka cloud status' inside a compute pod", perDirTimeout)
+	if lastErr != nil {
+		return fmt.Errorf("upload not confirmed after %v: %w", maxWait, lastErr)
+	}
+	return fmt.Errorf("upload timed out after %v — check 'weka cloud status' inside a compute pod", maxWait)
 }
 
 // ── bash completion ───────────────────────────────────────────────────────────
@@ -5877,10 +6993,154 @@ _weka_log_collector() {
 complete -F _weka_log_collector weka-log-collector ./weka-log-collector
 `
 
+// ── output files ──────────────────────────────────────────────────────────────
+
+// createPrivate creates a file that holds collected data: mode 0600, and under
+// sudo owned by the user who ran sudo, so that they can still copy it. An
+// existing regular file is replaced: it can belong to another user, and in
+// /tmp the kernel may refuse to open one like that even for root
+// (fs.protected_regular). A device or pipe given as --output is left as it is,
+// and the target of a symlink keeps its owner.
+func createPrivate(path string) (*os.File, error) {
+	flags := os.O_RDWR | os.O_CREATE | os.O_TRUNC
+	old, err := os.Lstat(path)
+	if os.IsNotExist(err) || err == nil && old.Mode().IsRegular() && os.Remove(path) == nil {
+		flags |= os.O_EXCL
+	}
+	f, err := os.OpenFile(path, flags, 0600)
+	if err != nil {
+		return nil, err
+	}
+	if fi, err := f.Stat(); err != nil || !fi.Mode().IsRegular() {
+		return f, nil
+	}
+	if err := f.Chmod(0600); err != nil {
+		warnf("Could not restrict the access to %s: %v", path, err)
+	}
+	if old != nil && old.Mode()&os.ModeSymlink != 0 {
+		return f, nil
+	}
+	giveToSudoUser(f)
+	return f, nil
+}
+
+// giveToSudoUser makes the user who ran sudo the owner of f, see sudoOwner.
+func giveToSudoUser(f *os.File) {
+	if uid, gid, ok := sudoOwner(os.Geteuid(), os.Getenv("SUDO_UID"), os.Getenv("SUDO_GID")); ok {
+		if err := f.Chown(uid, gid); err != nil {
+			vlogf("Could not change the owner of %s: %v", f.Name(), err)
+		}
+	}
+}
+
+// copyPrivate copies src to the temporary file dst, created by createPrivate.
+// dst is removed if the copy fails or the run is stopped.
+func copyPrivate(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, _, err := createOutput(dst)
+	if err != nil {
+		return err
+	}
+	_, err = io.Copy(out, in)
+	if closeErr := out.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		os.Remove(dst)
+	}
+	return err
+}
+
+// sudoOwner returns the user and group that ran sudo, from the values of
+// SUDO_UID and SUDO_GID. ok is false if we are not root or sudo was not used.
+func sudoOwner(euid int, sudoUID, sudoGID string) (uid, gid int, ok bool) {
+	uid, uidErr := strconv.Atoi(sudoUID)
+	gid, gidErr := strconv.Atoi(sudoGID)
+	if euid != 0 || uidErr != nil || gidErr != nil || uid <= 0 || gid < 0 {
+		return 0, 0, false
+	}
+	return uid, gid, true
+}
+
+// restrictOldFiles sets regular files directly in dirs to mode 0600 if others
+// could access them and returns their number.
+// Links are not followed and owners not changed.
+func restrictOldFiles(dirs ...string) int {
+	changed := 0
+	for _, dir := range dirs {
+		entries, _ := os.ReadDir(dir)
+		for _, e := range entries {
+			info, err := e.Info()
+			if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 == 0 {
+				continue
+			}
+			f, err := os.OpenFile(filepath.Join(dir, e.Name()), os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+			if err != nil {
+				continue
+			}
+			if fi, err := f.Stat(); err == nil && fi.Mode().IsRegular() && f.Chmod(0600) == nil {
+				changed++
+			}
+			f.Close()
+		}
+	}
+	return changed
+}
+
+// restrictOwnFolders runs restrictOldFiles on the tool's own folders if euid
+// is root.
+func restrictOwnFolders(euid int, dirs ...string) {
+	if euid != 0 {
+		return
+	}
+	if n := restrictOldFiles(dirs...); n > 0 {
+		logf("Set %d file(s) from earlier runs in %s to mode 0600", n, strings.Join(dirs, " and "))
+	}
+}
+
+// logOwnerHint prints ownerHint for a bundle that was written and kept.
+func logOwnerHint(path string) {
+	fi, err := os.Stat(path)
+	if err != nil || !fi.Mode().IsRegular() || os.Geteuid() != 0 {
+		return
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		return
+	}
+	loginUID, _ := os.ReadFile("/proc/self/loginuid")
+	if hint := ownerHint(path, st.Uid, strings.TrimSpace(string(loginUID))); hint != "" {
+		logf("%s", hint)
+	}
+}
+
+// ownerHint returns how to make a root-owned bundle readable for the login
+// user, or "" if that is not needed. loginUID is the user who logged in, which
+// "sudo su -" does not change; the kernel gives 4294967295 if it is not known.
+func ownerHint(path string, owner uint32, loginUID string) string {
+	if owner != 0 || loginUID == "0" {
+		return ""
+	}
+	name := "<user>"
+	if loginUID != "" && loginUID != "4294967295" {
+		name = loginUID
+		if u, err := user.LookupId(loginUID); err == nil {
+			name = u.Username
+		}
+	}
+	return fmt.Sprintf("The bundle can only be read by root. To copy it as another user, run first: chown %s %s", name, displayArgs([]string{path}))
+}
+
 // ── archive merging ───────────────────────────────────────────────────────────
 
 // mergeArchive reads a tar.gz from src and re-writes every entry into
-// the destination tar.Writer under a new root prefix.
+// the destination tar.Writer under a new root prefix. If src is cut off or
+// damaged, everything up to there is written, tw can take further entries, and
+// the error names the place.
 func mergeArchive(tw *tar.Writer, src io.Reader, newRoot string) (*HostManifest, error) {
 	var hostManifest *HostManifest
 	gr, err := gzip.NewReader(src)
@@ -5888,15 +7148,17 @@ func mergeArchive(tw *tar.Writer, src io.Reader, newRoot string) (*HostManifest,
 		return nil, fmt.Errorf("gzip open: %w", err)
 	}
 	defer gr.Close()
+	gr.Multistream(false) // a remote shell may have printed something after it
 	tr := tar.NewReader(gr)
 	transform := globalAnonymizer.enabled
+	last := "its start"
 	for {
 		hdr, err := tr.Next()
 		if err == io.EOF {
 			break
 		}
 		if err != nil {
-			return nil, fmt.Errorf("tar read: %w", err)
+			return hostManifest, fmt.Errorf("host archive cut off or damaged after %s: %w", last, err)
 		}
 		// strip old root prefix (first path component) and replace with newRoot
 		parts := strings.SplitN(hdr.Name, "/", 2)
@@ -5904,6 +7166,7 @@ func mergeArchive(tw *tar.Writer, src io.Reader, newRoot string) (*HostManifest,
 		if len(parts) > 1 {
 			rest = parts[1]
 		}
+		last = rest
 		hdr.Name = filepath.Join(newRoot, rest)
 
 		// The host's collection_manifest.json: a --node-only archive keeps it
@@ -5917,7 +7180,7 @@ func mergeArchive(tw *tar.Writer, src io.Reader, newRoot string) (*HostManifest,
 			hdr.Size <= maxManifestSize {
 			data, err = io.ReadAll(tr)
 			if err != nil {
-				return nil, fmt.Errorf("tar read entry: %w", err)
+				return hostManifest, fmt.Errorf("host archive cut off or damaged in %s: %w", last, err)
 			}
 			buffered = true
 			if m := parseHostManifest(data); m != nil {
@@ -5937,23 +7200,14 @@ func mergeArchive(tw *tar.Writer, src io.Reader, newRoot string) (*HostManifest,
 			hdr.Name = string(globalAnonymizer.Apply([]byte(hdr.Name)))
 		}
 
+		var readErr error
 		if transform {
 			// Read entry into memory, apply transforms, rewrite header with
-			// the (possibly changed) size. Text content gets the full pipeline;
-			// binary content gets the literal-only pass (safe substring
-			// substitution of known sensitive values, no regex on binary).
+			// the (possibly changed) size.
 			if !buffered {
-				data, err = io.ReadAll(tr)
-				if err != nil {
-					return nil, fmt.Errorf("tar read entry: %w", err)
-				}
+				data, readErr = io.ReadAll(tr)
 			}
-			if isLikelyText(data) {
-				data = redactSensitive(data)
-				data = globalAnonymizer.Apply(data)
-			} else {
-				data = globalAnonymizer.ApplyLiteralOnly(data)
-			}
+			data = archiveContent(data)
 			buffered = true
 		}
 
@@ -5965,14 +7219,21 @@ func mergeArchive(tw *tar.Writer, src io.Reader, newRoot string) (*HostManifest,
 			if _, err := tw.Write(data); err != nil {
 				return nil, fmt.Errorf("tar write data: %w", err)
 			}
+			if readErr != nil {
+				return hostManifest, fmt.Errorf("host archive cut off or damaged in %s: only %d bytes could be read: %w", last, len(data), readErr)
+			}
 			continue
 		}
 		if err := tw.WriteHeader(hdr); err != nil {
 			return nil, fmt.Errorf("tar write header: %w", err)
 		}
-		if _, err := io.Copy(tw, tr); err != nil {
-			return nil, fmt.Errorf("tar copy: %w", err)
+		if err := copyEntry(tw, tr, hdr.Size); err != nil {
+			return hostManifest, fmt.Errorf("host archive cut off or damaged in %s: %w", last, err)
 		}
+	}
+	// The checksum of the whole archive comes after the end of the tar.
+	if _, err := io.Copy(io.Discard, gr); err != nil {
+		return hostManifest, fmt.Errorf("host archive cut off or damaged: %w", err)
 	}
 	return hostManifest, nil
 }
@@ -6010,25 +7271,44 @@ func archiveExt(compression string) string {
 //   - the compression actually used ("gzip" or "xz")
 //
 // For "xz", it execs the system xz binary with -T0 (multi-threaded). If xz is
-// not on PATH, it warns and falls back to gzip. gzipLevel is only used for gzip.
-func newCompressedWriter(w io.Writer, compression string, gzipLevel int) (io.WriteCloser, func() error, string) {
+// not on PATH, it warns and falls back to gzip.
+// w is given to xz as it is: xz then writes to the file itself and can say why
+// a write failed.
+// gzip runs at its default level: level 9 makes logs only a few percent smaller
+// and is many times slower on trace archives, which are compressed already.
+func newCompressedWriter(w io.Writer, compression string) (io.WriteCloser, func() error, string) {
 	if compression == "xz" {
 		xzPath, err := exec.LookPath("xz")
 		if err != nil {
 			warnf("xz binary not found — falling back to gzip (install xz-utils or xz to use --compression xz)")
 		} else {
-			pr, pw := io.Pipe()
-			cmd := exec.Command(xzPath, "-z", "-T0", "-")
-			cmd.Stdin = pr
+			cmd := groupCommand(runCtx, xzPath, "-z", "-T0", "-")
 			cmd.Stdout = w
 			var stderrBuf bytes.Buffer
 			cmd.Stderr = &stderrBuf
-			if startErr := cmd.Start(); startErr != nil {
+			// A pipe of the OS: when xz dies, the next write fails.
+			pw, startErr := cmd.StdinPipe()
+			if startErr == nil {
+				startErr = cmd.Start()
+			}
+			if startErr != nil {
 				warnf("Failed to start xz: %v — falling back to gzip", startErr)
 			} else {
-				return pw, func() error {
+				var stalled atomic.Bool
+				watchdog := time.AfterFunc(xzStallLimit, func() {
+					stalled.Store(true)
+					_ = cmd.Process.Kill()
+				})
+				watchdog.Stop()
+				return xzWriter{pw, watchdog}, func() error {
+					watchdog.Reset(xzStallLimit)
+					defer watchdog.Stop()
 					pw.Close()
-					if waitErr := cmd.Wait(); waitErr != nil {
+					waitErr := cmd.Wait()
+					if stalled.Load() {
+						return fmt.Errorf("xz made no progress for %s and was stopped", xzStallLimit)
+					}
+					if waitErr != nil {
 						return fmt.Errorf("xz: %v: %s", waitErr, strings.TrimSpace(stderrBuf.String()))
 					}
 					return nil
@@ -6036,11 +7316,52 @@ func newCompressedWriter(w io.Writer, compression string, gzipLevel int) (io.Wri
 			}
 		}
 	}
-	gz, err := gzip.NewWriterLevel(w, gzipLevel)
-	if err != nil {
-		gz, _ = gzip.NewWriterLevel(w, gzip.DefaultCompression)
-	}
+	gzipToStdout.Store(w == os.Stdout)
+	gz := gzip.NewWriter(w)
 	return gz, gz.Close, "gzip"
+}
+
+// xzStallLimit is how long one write to xz, or its end, may take before xz is
+// killed. Long, because the output can go to a slow consumer.
+var xzStallLimit = 30 * time.Minute
+
+// xzWriter is the input of xz, with the watchdog running during each write.
+type xzWriter struct {
+	io.WriteCloser
+	watchdog *time.Timer
+}
+
+func (x xzWriter) Write(p []byte) (int, error) {
+	x.watchdog.Reset(xzStallLimit)
+	defer x.watchdog.Stop()
+	return x.WriteCloser.Write(p)
+}
+
+// finishBundle closes the tar, the compressor and the file (nil for stdout)
+// and returns the first write error of the whole bundle: tar and gzip keep the
+// error of an earlier write. The error of xz comes before that of tar, which
+// only sees the broken pipe. The bundle of a run that is being stopped is not
+// finished.
+func finishBundle(tw *tar.Writer, finalize func() error, f *os.File) error {
+	defer stopIfInterrupted()
+	stopIfInterrupted()
+	tarErr := tw.Close()
+	err := finalize()
+	if f != nil {
+		if closeErr := f.Close(); err == nil {
+			err = closeErr
+		}
+	}
+	if err == nil {
+		err = tarErr
+	}
+	return err
+}
+
+// reportIncomplete says that the bundle was cut off by a write error.
+func reportIncomplete(outDesc string, err error) {
+	errorf("Bundle INCOMPLETE: %v", err)
+	errorf("  %s ends early. What it holds can still be unpacked.", outDesc)
 }
 
 // ── kubernetes collection ─────────────────────────────────────────────────────
@@ -6124,31 +7445,28 @@ func (k *kubectlRunner) run(args ...string) ([]byte, error) {
 var errKubectlTimeout = errors.New("kubectl timed out")
 
 // runTimeout is run with an explicit timeout instead of the runner default.
-func (k *kubectlRunner) runTimeout(timeout time.Duration, args ...string) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+func (k *kubectlRunner) runTimeout(timeout time.Duration, args ...string) (out []byte, err error) {
+	step(func() { out, err = k.runIn(runCtx, timeout, nil, args...) })
+	return out, err
+}
+
+// command returns a command that runs here or on the jump host.
+func (k *kubectlRunner) command(ctx context.Context, binary string, args ...string) *exec.Cmd {
+	if k.jumpHost == "" {
+		return groupCommand(ctx, binary, args...)
+	}
+	return groupCommand(ctx, "ssh", append(sshArgs(), sshTarget(k.jumpHost), binary+" "+shellJoin(args))...)
+}
+
+// runIn runs kubectl until ctx ends or the timeout is over.
+func (k *kubectlRunner) runIn(ctx context.Context, timeout time.Duration, stdin io.Reader, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	kcArgs := k.buildKubectlArgs(args)
-
-	var cmd *exec.Cmd
-	if k.jumpHost != "" {
-		// Serialize kubectl args as a single shell string for SSH transport.
-		parts := make([]string, len(kcArgs))
-		for i, a := range kcArgs {
-			parts[i] = shellQuote(a)
-		}
-		remoteCmd := "kubectl " + strings.Join(parts, " ")
-		sshOpts := append(sshArgs(), sshTarget(k.jumpHost), remoteCmd)
-		cmd = exec.CommandContext(ctx, "ssh", sshOpts...)
-	} else {
-		cmd = exec.CommandContext(ctx, "kubectl", kcArgs...)
-	}
-
-	// A killed kubectl (or ssh to the jump host) can leave a child holding
-	// the output pipe; do not wait for it past the deadline.
-	cmd.WaitDelay = 5 * time.Second
+	cmd := k.command(ctx, "kubectl", k.buildKubectlArgs(args)...)
+	cmd.Stdin = stdin
 	out, err := cmd.CombinedOutput()
-	if err != nil {
+	if err = commandError(err); err != nil {
 		if ctx.Err() == context.DeadlineExceeded {
 			return out, fmt.Errorf("kubectl %s: %w after %s", args[0], errKubectlTimeout, timeout)
 		}
@@ -6166,25 +7484,11 @@ func (k *kubectlRunner) runLenient(args ...string) []byte {
 
 // runExternal runs an arbitrary binary (not kubectl) locally or via SSH jump host.
 // Used for tools like helm that have their own binary separate from kubectl.
-func (k *kubectlRunner) runExternal(binary string, args ...string) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), k.timeout)
+func (k *kubectlRunner) runExternal(binary string, args ...string) (out []byte, err error) {
+	ctx, cancel := context.WithTimeout(runCtx, k.timeout)
 	defer cancel()
-
-	var cmd *exec.Cmd
-	if k.jumpHost != "" {
-		parts := make([]string, len(args))
-		for i, a := range args {
-			parts[i] = shellQuote(a)
-		}
-		remoteCmd := shellQuote(binary) + " " + strings.Join(parts, " ")
-		sshOpts := append(sshArgs(), sshTarget(k.jumpHost), remoteCmd)
-		cmd = exec.CommandContext(ctx, "ssh", sshOpts...)
-	} else {
-		cmd = exec.CommandContext(ctx, binary, args...)
-	}
-
-	out, err := cmd.CombinedOutput()
-	if err != nil {
+	step(func() { out, err = k.command(ctx, binary, args...).CombinedOutput() })
+	if err = commandError(err); err != nil {
 		return out, fmt.Errorf("%s: %w", binary, err)
 	}
 	return out, nil
@@ -6227,30 +7531,11 @@ func (k *kubectlRunner) copyFileToPod(ns, pod, localPath, remotePath string) err
 	}
 	defer f.Close()
 
-	remoteCmd := "cat > " + shellQuote(remotePath)
-	kcArgs := k.buildKubectlArgs([]string{"exec", "-i", pod, "-n", ns, "--", "sh", "-c", remoteCmd})
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
-	defer cancel()
-
-	var cmd *exec.Cmd
-	if k.jumpHost != "" {
-		parts := make([]string, len(kcArgs))
-		for i, a := range kcArgs {
-			parts[i] = shellQuote(a)
-		}
-		sshCmd := "kubectl " + strings.Join(parts, " ")
-		sshOpts := append(sshArgs(), sshTarget(k.jumpHost), sshCmd)
-		cmd = exec.CommandContext(ctx, "ssh", sshOpts...)
-	} else {
-		cmd = exec.CommandContext(ctx, "kubectl", kcArgs...)
-	}
-	cmd.Stdin = f
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("copy to pod: %w: %s", err, strings.TrimSpace(string(out)))
-	}
-	return nil
+	remoteCmd := "umask 077; cat > " + shellQuote(remotePath)
+	step(func() {
+		_, err = k.runIn(runCtx, 10*time.Minute, f, "exec", "-i", pod, "-n", ns, "--", "sh", "-c", remoteCmd)
+	})
+	return err
 }
 
 // safeName replaces characters unsafe for tar paths (/, :, space) with _.
@@ -6846,7 +8131,18 @@ func collectK8sOptWekaLogs(tw *tar.Writer, kc *kubectlRunner, ns, pod, archiveDi
 		// Preserve directory structure: strip /opt/weka/logs/ prefix and use
 		// the remaining path directly so weka/output.log.1 stays as weka/output.log.1.
 		rel := strings.TrimPrefix(f, logPath+"/")
-		_ = addBytesToArchive(tw, archiveDir+"/"+rel, content)
+		plain, isGz := strings.CutSuffix(f, ".gz")
+		content, dest, note, skip := unpackLog(content, archiveDir+"/"+rel, isGz && slices.Contains(files, plain))
+		if skip != "" {
+			note = "not collected: " + skip
+		}
+		if note != "" {
+			m.Errors = append(m.Errors, fmt.Sprintf("%s/%s: %s: %s", ns, pod, f, note))
+			warnf("k8s: %s/%s: %s: %s", ns, pod, f, note)
+		}
+		if skip == "" {
+			_ = addBytesToArchive(tw, dest, content)
+		}
 	}
 }
 
@@ -7118,12 +8414,16 @@ func runK8sMode(args []string) int {
 
 	logFilePath := filepath.Join(logsDir, fmt.Sprintf("weka-log-collector-k8s-%s.log",
 		time.Now().Format("2006-01-02T15-04-05")))
-	if lf, err := os.OpenFile(logFilePath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644); err == nil {
+	if lf, err := createPrivate(logFilePath); err == nil {
 		debugLog = lf
 		defer lf.Close()
 		fmt.Fprintf(os.Stderr, "Debug log: %s\n", logFilePath)
 	} else {
 		warnf("Cannot open debug log %s: %v", logFilePath, err)
+	}
+
+	if *outputPath == "" {
+		restrictOwnFolders(os.Geteuid(), bundlesDir, logsDir)
 	}
 
 	collectionStart := time.Now()
@@ -7150,7 +8450,7 @@ func runK8sMode(args []string) int {
 		} else {
 			errorf("Ensure kubectl is installed and kubeconfig is accessible")
 		}
-		os.Exit(1)
+		return 1
 	}
 	logf("  %s", strings.SplitN(strings.TrimSpace(string(verOut)), "\n", 2)[0])
 
@@ -7217,13 +8517,13 @@ func runK8sMode(args []string) int {
 	}
 
 	// Open output archive
-	outFile, err := os.Create(outPath)
+	outFile, done, err := createOutput(outPath)
 	if err != nil {
 		errorf("Cannot create output file %s: %v", outPath, err)
-		os.Exit(1)
+		return 1
 	}
 
-	cw, finalize, _ := newCompressedWriter(outFile, *compression, gzip.BestCompression)
+	cw, finalize, _ := newCompressedWriter(outFile, *compression)
 	tw := tar.NewWriter(cw)
 
 	archiveRoot := "k8s"
@@ -7255,16 +8555,13 @@ func runK8sMode(args []string) int {
 	manifestJSON, _ := json.MarshalIndent(m, "", "  ")
 	_ = addBytesToArchive(tw, archiveRoot+"/collection_manifest.json", manifestJSON)
 
-	if err := tw.Close(); err != nil {
-		errorf("Finalizing tar: %v", err)
-	}
-	if err := finalize(); err != nil {
-		errorf("Finalizing archive: %v", err)
-	}
-	outFile.Close()
+	writeErr := finishBundle(tw, finalize, outFile)
+	done()
 
 	elapsed := time.Since(collectionStart).Round(time.Second)
-	if info, err := os.Stat(outPath); err == nil {
+	if writeErr != nil {
+		reportIncomplete(outPath, writeErr)
+	} else if info, err := os.Stat(outPath); err == nil {
 		logf("\nK8s collection complete → %s (%d KB, took %s)",
 			outPath, info.Size()/1024, elapsed)
 	} else {
@@ -7273,22 +8570,25 @@ func runK8sMode(args []string) int {
 	logf("  Commands: %d total, %d failed", m.TotalCommands, m.FailedCommands)
 
 	uploadFailed := false
-	if *upload {
+	if *upload && writeErr == nil {
 		if err := uploadK8sBundle(kc, ns.Cluster, outPath); err != nil {
 			errorf("Upload failed: %v", err)
 			uploadFailed = true
 		}
 	}
 
+	keyFailed := false
 	if globalAnonymizer.enabled {
 		if err := globalAnonymizer.writeKey(keyPath); err != nil {
-			warnf("Could not write anonymization mapping: %v", err)
+			errorf("Could not write anonymization mapping: %v", err)
+			keyFailed = true
 		} else {
 			logf("\nAnonymization mapping → %s", keyPath)
 			logf("Keep this file at your site — it is needed to decode anonymized values when troubleshooting.")
 		}
 	}
-	if uploadFailed {
+	logOwnerHint(outPath)
+	if uploadFailed || keyFailed || writeErr != nil {
 		return 1
 	}
 	return 0
@@ -7439,7 +8739,7 @@ func handleListBundles() {
 	}
 
 	// ── remote nodes ──────────────────────────────────────────────────────
-	nodes, err := discoverClusterNodes(false)
+	nodes, _, err := discoverClusterNodes(false)
 	if err != nil || len(nodes) == 0 {
 		return
 	}
@@ -7595,7 +8895,7 @@ func handleCleanBundles() {
 	// ── cluster-wide cleanup ───────────────────────────────────────────────
 	// If we can discover cluster nodes, SSH to each and clean up their
 	// logs/ and bundles/ as well.
-	nodes, err := discoverClusterNodes(false)
+	nodes, _, err := discoverClusterNodes(false)
 	if err != nil || len(nodes) == 0 {
 		return
 	}
@@ -7625,6 +8925,7 @@ func main() {
 	// first, so it runs last.
 	exitCode := 0
 	defer func() {
+		exiting.Lock() // does not return if exitProcess is at work
 		if exitCode != 0 {
 			os.Exit(exitCode)
 		}
@@ -7633,6 +8934,7 @@ func main() {
 	// Subcommand routing: must precede flag.Parse() so k8s-specific flags are
 	// not seen by the global flag set and --help stays uncluttered.
 	if len(os.Args) > 1 && os.Args[1] == "k8s" {
+		startSignalHandler()
 		exitCode = runK8sMode(os.Args[2:])
 		return
 	}
@@ -7645,7 +8947,7 @@ func main() {
 		localOnly          = flag.Bool("local", false, "Collect from local host only (no SSH, no cluster query)")
 		nodeOnly           = flag.Bool("node-only", false, "Skip cluster-wide weka commands; collect only node-local data (used internally by SSH collection)")
 		upload             = flag.Bool("upload", false, "Upload the collected archive to Weka Home (requires 'weka cloud enable')")
-		cmdTimeout         = flag.Duration("cmd-timeout", 120*time.Second, "Timeout per command")
+		cmdTimeout         = flag.Duration("cmd-timeout", 120*time.Second, "Time limit per command; the command and everything it started are stopped")
 		statsTimeout       = flag.Duration("stats-timeout", 5*time.Minute, "Timeout per weka stats command (stats queries can be slow on large clusters)")
 		noStats            = flag.Bool("no-stats", false, "Skip weka stats commands (useful on large or heavily loaded clusters)")
 		noShellHistoryFlag = flag.Bool("no-shell-history", false, "Skip collecting /root/.bash_history from nodes (history may contain credentials or tokens)")
@@ -7665,6 +8967,7 @@ func main() {
 		collectTracesFlag  = flag.Bool("collect-traces", false, "Collect traces via trace_extractor (WEKA v5.x+ only; requires --start-time; window capped at 1 hour)")
 		traceExtractorPath = flag.String("trace-extractor-path", "", "Path to trace_extractor binary (default: auto-discover alongside wlc binary or in PATH)")
 		traceTimeoutFlag   = flag.Duration("trace-timeout", defaultTraceTimeout, "Maximum run time of trace_extractor on each node (e.g. 10m, 30m)")
+		stopOnStdinEOF     = flag.Bool("stop-on-stdin-eof", false, "Internal: stop the run when stdin is closed (set by the orchestrator, which holds it open)")
 		traceSkipFlag      = flag.String("trace-skip-reason", "", "Internal: why this node collects no traces (set by the orchestrator when trace_extractor could not be deployed)")
 	)
 	var hosts multiStringFlag
@@ -7719,6 +9022,13 @@ func main() {
 		return
 	}
 
+	if *listBundles || *cleanBundles {
+		// Ctrl-C also has to stop the weka commands. "| head" ends these two
+		// as usual, without a message.
+		startSignalHandler()
+		signal.Reset(syscall.SIGPIPE)
+	}
+
 	if *listBundles {
 		handleListBundles()
 		return
@@ -7740,18 +9050,25 @@ func main() {
 			errorf("--upload-file: %v", err)
 			os.Exit(1)
 		}
+		startSignalHandler()
 		if err := uploadBundle(abs, 0); err != nil {
 			errorf("Upload failed: %v", err)
-			os.Exit(1)
+			exitProcess(1)
 		}
 		return
+	}
+
+	// From here on an interrupt or termination stops the commands of the run
+	// and removes its temporary files, see exitProcess.
+	startSignalHandler()
+	if *stopOnStdinEOF {
+		go watchStdin()
 	}
 
 	// ── acquire run lock ─────────────────────────────────────────────────
 	// Prevents two concurrent collections on the same node from colliding on
 	// remote SSH state, disk-space checks, and signal-handler cleanups. The
-	// lock is released on normal exit (defer) and inside the cluster-mode
-	// signal handler below.
+	// lock is released on normal exit (defer) and by exitProcess.
 	//
 	// Skipped for --node-only invocations: those are SSH-launched sub-tasks
 	// of an orchestrator that already holds its own lock. Acquiring here too
@@ -7764,14 +9081,8 @@ func main() {
 			os.Exit(1)
 		}
 		defer releaseRunLock()
+		addExitCleanup(releaseRunLock)
 	}
-
-	// Until a more specific handler takes over (the cluster handler, or
-	// uploadBundle's), an interrupt or termination runs the exit cleanups:
-	// the trace step's temp dir and extractor, an extractor copy, an
-	// unfinished output file. Without it a node killed by the orchestrator's
-	// pkill or by timeout(1) left its partial trace archive in $TMPDIR.
-	startEarlySignalHandler(!*nodeOnly)
 
 	// ── open debug log file ───────────────────────────────────────────────
 	// Skip when output is stdout (--output -): this is a remote node collection
@@ -7779,10 +9090,9 @@ func main() {
 	// creating one on the remote node too would leave stale files and confuse users
 	// on nodes that are also the orchestrator.
 	if *outputPath != "-" {
-		logsDir := filepath.Join(wlcBaseDir, "logs")
-		_ = os.MkdirAll(logsDir, 0755)
-		logPath := filepath.Join(logsDir, fmt.Sprintf("weka-log-collector-%s.log", time.Now().Format("2006-01-02T15-04-05")))
-		if lf, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644); err == nil {
+		_ = os.MkdirAll(wlcLogsDir, 0755)
+		logPath := filepath.Join(wlcLogsDir, fmt.Sprintf("weka-log-collector-%s.log", time.Now().Format("2006-01-02T15-04-05")))
+		if lf, err := createPrivate(logPath); err == nil {
 			debugLog = lf
 			defer lf.Close()
 			fmt.Fprintf(os.Stderr, "Debug log: %s\n", logPath)
@@ -7790,6 +9100,8 @@ func main() {
 			fmt.Fprintf(os.Stderr, "[WARN] could not open debug log %s: %v\n", logPath, err)
 		}
 	}
+
+	restrictOwnFolders(os.Geteuid(), wlcBundlesDir, wlcLogsDir)
 
 	// ── validate profile ──────────────────────────────────────────────────
 	validProfile := false
@@ -7801,7 +9113,7 @@ func main() {
 	}
 	if !validProfile {
 		errorf("unknown profile %q. Valid profiles: %s", *profileStr, strings.Join(validProfiles, ", "))
-		os.Exit(1)
+		exitProcess(1)
 	}
 
 	// ── parse time window ─────────────────────────────────────────────────
@@ -7810,7 +9122,7 @@ func main() {
 		t, err := parseInputTime(*startTimeStr)
 		if err != nil {
 			errorf("--start-time: %v", err)
-			os.Exit(1)
+			exitProcess(1)
 		}
 		from = t
 	}
@@ -7818,19 +9130,19 @@ func main() {
 		t, err := parseInputTime(*endTimeStr)
 		if err != nil {
 			errorf("--end-time: %v", err)
-			os.Exit(1)
+			exitProcess(1)
 		}
 		to = t
 	}
 	if !from.IsZero() && !to.IsZero() && to.Before(from) {
 		errorf("--end-time (%s) is before --start-time (%s)", to.Format(time.RFC3339), from.Format(time.RFC3339))
-		os.Exit(1)
+		exitProcess(1)
 	}
 
 	// ── validate trace collection window and resolve binary ───────────────
 	if err := validateTraceTimeout(*traceTimeoutFlag); err != nil {
 		errorf("%v", err)
-		os.Exit(1)
+		exitProcess(1)
 	}
 	traceTimeout = *traceTimeoutFlag
 	if *collectTracesFlag {
@@ -7871,7 +9183,7 @@ func main() {
 		for _, f := range traceFilters {
 			if strings.Contains(f, "&") {
 				errorf("--trace-filter: use 'and' instead of '&' in filter expressions (e.g. \"container=drives0 and slot=1\")")
-				os.Exit(1)
+				exitProcess(1)
 			}
 		}
 		var err error
@@ -7885,19 +9197,25 @@ func main() {
 			resolvedTraceExtractorPath = ""
 		} else if err != nil {
 			errorf("--collect-traces: %v", err)
-			os.Exit(1)
+			exitProcess(1)
 		}
 		// The orchestrating node runs the extractor directly (remote nodes get
 		// chmod +x in the ssh command). If it is not executable, run a copy.
 		if resolvedTraceExtractorPath != "" {
-			p, cleanup, err := executableTraceExtractor(resolvedTraceExtractorPath)
+			var p string
+			var cleanup func()
+			var err error
+			step(func() {
+				if p, cleanup, err = executableTraceExtractor(resolvedTraceExtractorPath); err == nil {
+					addExitCleanup(cleanup)
+				}
+			})
 			if err != nil {
 				errorf("--collect-traces: %s: %v", resolvedTraceExtractorPath, err)
 				exitCode = 1
 				return
 			}
 			defer cleanup()
-			addExitCleanup(cleanup)
 			traceExtractorSource = resolvedTraceExtractorPath
 			if p != resolvedTraceExtractorPath {
 				logf("Traces:   %s is not executable; running a copy (%s)", resolvedTraceExtractorPath, p)
@@ -7977,6 +9295,12 @@ func main() {
 		}
 	}
 
+	// Runs last, when an uploaded bundle is already removed. A node of a
+	// cluster run has nobody to tell.
+	if !toStdout && !*nodeOnly {
+		defer func() { logOwnerHint(outPath) }()
+	}
+
 	// ── print collection plan ─────────────────────────────────────────────
 	logf("weka-log-collector %s", version)
 	logf("Profile:  %s", *profileStr)
@@ -8016,7 +9340,8 @@ func main() {
 			return
 		}
 		if err := globalAnonymizer.writeKey(keyPath); err != nil {
-			warnf("Could not write anonymization mapping: %v", err)
+			errorf("Could not write anonymization mapping: %v", err)
+			exitCode = 1
 			return
 		}
 		logf("\nAnonymization mapping → %s", keyPath)
@@ -8024,11 +9349,21 @@ func main() {
 	}()
 
 	// ── pre-discover for cluster mode (cache result for later use) ───────
+	noteDownHosts := func(down []clusterNode) {
+		if *clientsOnly {
+			down = filterClientNodes(down)
+		}
+		skippedDownHosts = nil
+		for _, n := range filterNodesByContainerID(down, []int(containerIDs)) {
+			skippedDownHosts = append(skippedDownHosts, nodeDisplay(n))
+		}
+	}
 	var preDiscoveredHosts []string
 	var preDiscoveredDisplayMap map[string]string
 	if !*localOnly && !toStdout {
 		if len(hosts) == 0 {
-			if nodes, err := discoverClusterNodes(*withClients || *clientsOnly); err == nil {
+			if nodes, down, err := discoverClusterNodes(*withClients || *clientsOnly); err == nil {
+				noteDownHosts(down)
 				if *clientsOnly {
 					nodes = filterClientNodes(nodes)
 				}
@@ -8060,6 +9395,15 @@ func main() {
 				di.Path, di.AvailMB, minFreeSpaceMB)
 			errorf("Tip: use --output /path/on/bigger/disk to write to a different filesystem.")
 			errorf("     Or free up space on %s first.", di.Path)
+			exitProcess(1)
+		}
+	}
+
+	// The archives of all hosts pass through the temp dir, also with --output -.
+	if !*localOnly && (!*upload || toStdout) {
+		if low := lowTempSpace(); low != "" {
+			errorf("Not enough free space: %s, need at least %d MB.", low, minFreeSpaceMB)
+			errorf("Tip: free up space there, or set TMPDIR to a directory on another disk (with sudo: sudo TMPDIR=/path weka-log-collector ...).")
 			exitProcess(1)
 		}
 	}
@@ -8098,7 +9442,19 @@ func main() {
 	if *localOnly {
 		localStart := time.Now()
 		phase("Local collection")
-		writeArchive(outPath, toStdout, *profileStr, from, to, *cmdTimeout, *statsTimeout, *noStats, *nodeOnly, containerNames, nil, extraCmds, *compression)
+		if *nodeOnly && *upload && !toStdout {
+			// Nobody looks for the bundle on this node after an interrupt.
+			addExitCleanup(func() { os.Remove(outPath) })
+		}
+		if err := writeArchive(outPath, toStdout, *profileStr, from, to, *cmdTimeout, *statsTimeout, *noStats, *nodeOnly, containerNames, nil, extraCmds, *compression); err != nil {
+			exitCode = 1
+			if *nodeOnly && *upload && !toStdout {
+				// Nobody looks for it on this node, and the disk is full.
+				os.Remove(outPath)
+				logf("Removed %s", outPath)
+			}
+			return
+		}
 		if !toStdout {
 			elapsed := time.Since(localStart).Round(time.Second)
 			logf("Collection complete → %s  (took %s)", outPath, elapsed)
@@ -8121,8 +9477,15 @@ func main() {
 	phase("Discovering cluster hosts")
 	clusterHosts := []string(hosts)
 	nodeDisplayMap := map[string]string{} // ip → "hostname (ip)" for log output
+	warnDownHosts := func() {
+		if text := downHostsText(); text != "" {
+			warnf("Not collected: %s. To collect one anyway, use --host <ip>.", text)
+			vlogf("hosts without a container that is UP: %s", strings.Join(skippedDownHosts, ", "))
+		}
+	}
 	if len(clusterHosts) == 0 {
 		if len(preDiscoveredHosts) > 0 {
+			warnDownHosts()
 			// Reuse result from early discovery (already filtered by --container-id)
 			clusterHosts = preDiscoveredHosts
 			nodeDisplayMap = preDiscoveredDisplayMap
@@ -8139,21 +9502,26 @@ func main() {
 			}
 			logf("Discovered %d cluster host(s): %s", len(clusterHosts), strings.Join(displays, ", "))
 		} else {
-			nodes, err := discoverClusterNodes(*withClients || *clientsOnly)
+			nodes, down, err := discoverClusterNodes(*withClients || *clientsOnly)
 			if err != nil {
 				warnf("Could not discover cluster hosts: %v", err)
 				warnf("Falling back to local-only collection. Use --host to specify hosts manually.")
-				writeArchive(outPath, toStdout, *profileStr, from, to, *cmdTimeout, *statsTimeout, *noStats, false, containerNames, nil, extraCmds, *compression)
+				clusterFallbackReason = err.Error()
+				exitCode = 1 // not what was asked for
+				if err := writeArchive(outPath, toStdout, *profileStr, from, to, *cmdTimeout, *statsTimeout, *noStats, false, containerNames, nil, extraCmds, *compression); err != nil {
+					return
+				}
 				if *upload && !toStdout {
 					if err := uploadBundle(outPath, 0); err != nil {
 						errorf("Upload failed: %v", err)
-						exitCode = 1
 					} else {
 						os.Remove(outPath)
 					}
 				}
 				return
 			}
+			noteDownHosts(down)
+			warnDownHosts()
 			if *clientsOnly {
 				nodes = filterClientNodes(nodes)
 				if len(nodes) == 0 {
@@ -8196,38 +9564,8 @@ func main() {
 		errorf("Could not determine executable path: %v", err)
 		exitProcess(1)
 	}
-	// ── signal handler: clean up remote processes on interrupt ───────────
-	// On Ctrl+C, SIGTERM or SIGHUP (terminationSignals), SSH to every host that is
-	// currently being collected and kill the remote weka-log-collector process
-	// and its binary. We wait for all kills to complete before exiting so we
-	// don't leave orphaned processes consuming CPU/disk on production nodes.
-	stopEarlySignalHandler()
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, terminationSignals()...)
-	clusterSignalHandler.Store(true)
-	go func() {
-		<-sigCh
-		logf("\nInterrupted — killing remote processes and cleaning up...")
-		remoteBin := remoteBinPath()
-		killCmd := remoteKillCommand(remoteBin)
-		var cleanupWg sync.WaitGroup
-		activeRemoteHosts.Range(func(k, _ interface{}) bool {
-			host := k.(string)
-			cleanupWg.Add(1)
-			go func() {
-				defer cleanupWg.Done()
-				args := append(sshArgs(), sshTarget(host), killCmd)
-				exec.Command("ssh", args...).Run() //nolint:errcheck // best-effort cleanup
-			}()
-			return true
-		})
-		cleanupWg.Wait()
-		runExitCleanups()
-		releaseRunLock()
-		logf("Cleanup complete.")
-		os.Exit(1)
-	}()
-	defer signal.Stop(sigCh)
+	// If the run is stopped, no collector may keep running on the hosts.
+	addExitCleanup(cleanRemoteHosts)
 
 	// ── per-node space pre-check ──────────────────────────────────────────
 	// Check available space on every cluster node in parallel before collection
@@ -8335,15 +9673,21 @@ func main() {
 		go func() {
 			defer wg.Done()
 			logf("  [local] collecting (cluster-wide commands + node-local data)...")
-			writeArchive(outPath, false, *profileStr, from, to, *cmdTimeout, *statsTimeout, *noStats, false, containerNames, nil, extraCmds, *compression)
-			logf("  [local] uploading to Weka Home...")
-			err := uploadBundle(outPath, sharedSessionID)
-			if err == nil {
-				os.Remove(outPath) // uploaded; no need to keep local copy
-			} else {
-				errorf("[local] upload failed: %v", err)
+			err := writeArchive(outPath, false, *profileStr, from, to, *cmdTimeout, *statsTimeout, *noStats, false, containerNames, nil, extraCmds, *compression)
+			incomplete := err != nil
+			if !incomplete {
+				logf("  [local] uploading to Weka Home...")
+				err = uploadBundle(outPath, sharedSessionID)
+				if err == nil {
+					os.Remove(outPath) // uploaded; no need to keep local copy
+				} else {
+					errorf("[local] upload failed: %v", err)
+				}
 			}
 			mu.Lock()
+			if incomplete {
+				exitCode = 1
+			}
 			allResults = append(allResults, nodeUploadResult{"local", err})
 			mu.Unlock()
 		}()
@@ -8360,8 +9704,20 @@ func main() {
 			// Pre-flight: probe one host before committing to the full deploy
 			// cycle. Fail fast if SSH access is unavailable — no point queuing
 			// 30-second timeouts per host or showing errors after local upload.
+			displayOf := func(host string) string {
+				if d := nodeDisplayMap[host]; d != "" {
+					return d
+				}
+				return host
+			}
 			if err := probeSSHAccess(remoteHosts[0]); err != nil {
-				warnf("SSH access check failed on %s (%s) — skipping distributed collection.\n  Only this node's data will be collected.\n  Fix: ensure passwordless SSH is configured from this node to all cluster nodes, then re-run.", nodeDisplayMap[remoteHosts[0]], err)
+				first := displayOf(remoteHosts[0])
+				warnf("SSH access check failed on %s (%s) — skipping distributed collection.\n  Only this node's data will be collected.\n  Fix: ensure passwordless SSH is configured from this node to all cluster nodes, then re-run.", first, err)
+				mu.Lock()
+				for _, h := range remoteHosts {
+					allResults = append(allResults, nodeUploadResult{displayOf(h), fmt.Errorf("not tried, no SSH access to %s", first)})
+				}
+				mu.Unlock()
 			} else {
 				wg.Add(1)
 				go func() {
@@ -8369,11 +9725,7 @@ func main() {
 					remoteResults := uploadCluster(remoteHosts, nodeDisplayMap, selfPath, *profileStr, from, to, *cmdTimeout, 10, containerNames, sharedSessionID, *compression)
 					mu.Lock()
 					for _, r := range remoteResults {
-						display := nodeDisplayMap[r.Host]
-						if display == "" {
-							display = r.Host
-						}
-						allResults = append(allResults, nodeUploadResult{display, r.Err})
+						allResults = append(allResults, nodeUploadResult{displayOf(r.Host), r.Err})
 					}
 					mu.Unlock()
 				}()
@@ -8402,6 +9754,9 @@ func main() {
 			logf("  Failed:   %s", strings.Join(failedDisplays, ", "))
 			logf("  Tip: check SSH access and 'weka cloud status' on failed nodes.")
 		}
+		if text := downHostsText(); text != "" {
+			warnf("  Not collected: %s", text)
+		}
 		if succeeded == 0 {
 			exitCode = 1
 		}
@@ -8411,8 +9766,9 @@ func main() {
 	// Non-upload path: collect all nodes, merge into single central archive.
 	phase("Collecting from cluster hosts")
 	results := collectCluster(clusterHosts, nodeDisplayMap, selfPath, *profileStr, from, to, *cmdTimeout, 10, containerNames)
+	stopIfInterrupted()
 	phase("Writing archive")
-	if writeMergedArchive(outPath, toStdout, results, *profileStr, from, to, *cmdTimeout, *statsTimeout, *noStats, collectionStart, extraCmds, *compression) == 0 {
+	if merged, err := writeMergedArchive(outPath, toStdout, results, *profileStr, from, to, *cmdTimeout, *statsTimeout, *noStats, collectionStart, extraCmds, *compression); merged == 0 || err != nil {
 		exitCode = 1
 	}
 }
@@ -8421,6 +9777,10 @@ func main() {
 // in parallel (up to workers at a time). Logs each host's result atomically with
 // a [done/total] progress counter so output stays readable on large clusters.
 func collectCluster(hosts []string, displayNames map[string]string, selfPath, profile string, from, to time.Time, cmdTimeout time.Duration, workers int, containerNames []string) []HostResult {
+	if len(hosts) == 0 {
+		errorf("There is no host to collect from.")
+		return nil
+	}
 	// ── phase 1: deploy binary to all hosts ───────────────────────────────
 	phase("Deploying binary to cluster hosts")
 	deployed, deployFailed := deployAll(hosts, displayNames, selfPath)
@@ -8453,7 +9813,7 @@ func collectCluster(hosts []string, displayNames map[string]string, selfPath, pr
 			sem <- struct{}{}
 			defer func() { <-sem }()
 			logf("  [%s] collecting...", display)
-			r := collectFromHost(host, display, selfPath, profile, from, to, 5*cmdTimeout, containerNames)
+			r := collectFromHost(host, display, selfPath, profile, from, to, cmdTimeout, containerNames)
 			mu.Lock()
 			done++
 			n := done
@@ -8467,6 +9827,7 @@ func collectCluster(hosts []string, displayNames map[string]string, selfPath, pr
 		}()
 	}
 	wg.Wait()
+	cleanRemoteHosts() // those whose ssh session broke
 	return append(results, failures...)
 }
 
@@ -8475,45 +9836,32 @@ func collectCluster(hosts []string, displayNames map[string]string, selfPath, pr
 // local uploader, and cleans up the local archive. The caller handles start/completion logs.
 // It returns the node's own "Traces:" summary line (empty when traces were
 // not collected), since in --upload mode no merged summary is written.
-func uploadFromHost(host, displayName, selfPath, profile string, from, to time.Time, sshTimeout time.Duration, containerNames []string, sessionID int64, compression string) (string, error) {
+func uploadFromHost(host, displayName, selfPath, profile string, from, to time.Time, cmdTimeout time.Duration, containerNames []string, sessionID int64, compression string) (string, error) {
 	if displayName == "" {
 		displayName = host
 	}
 	sshTarget := sshTarget(host)
 	remoteBin := remoteBinPath()
 
-	// Register this host as active so the signal handler can kill it on interrupt.
-	activeRemoteHosts.Store(host, remoteBin)
 	defer activeRemoteHosts.Delete(host)
+	sshTimeout, remoteShellCmd := uploadRemoteCommand(host, remoteBin, profile, from, to, containerNames, sessionID, compression, cmdTimeout)
 
-	sshTimeout, remoteShellCmd := uploadRemoteCommand(host, remoteBin, profile, from, to, containerNames, sessionID, compression, sshTimeout)
-
-	var stderrBuf bytes.Buffer
-	sshCmd := exec.Command("ssh", append(sshArgs(), sshTarget, remoteShellCmd)...)
-	sshCmd.Stderr = &stderrBuf
-	if err := sshCmd.Run(); err != nil {
-		if exitErr, ok := err.(*exec.ExitError); ok {
-			exitCode := exitErr.ExitCode()
-			errMsg := strings.TrimSpace(stderrBuf.String())
-			if exitCode == 124 {
-				return "", fmt.Errorf("timed out after %s — collection/upload took too long", sshTimeout)
-			}
-			if exitCode == 137 {
-				vlogf("[%s] remote output:\n%s", host, errMsg)
-				return "", fmt.Errorf("process killed (OOM) — try --start-time to reduce size: %s", remoteErrorSummary(errMsg))
-			}
-			// The full node output goes to the debug log (and --verbose); the
-			// returned error keeps only the cause.
-			vlogf("[%s] remote output:\n%s", host, errMsg)
-			return "", remoteFailure(exitCode, errMsg)
-		}
-		return "", fmt.Errorf("SSH error: %v", err)
+	stderr, err := runOnNode(host, remoteShellCmd, sshTimeout, nil)
+	if err != nil {
+		// The full node output goes to the debug log (and --verbose); the
+		// returned error keeps only the cause.
+		vlogf("[%s] remote output:\n%s", host, stderr)
+		return "", err
 	}
-	// Clean up remote logs/ and bundles/ after successful upload.
-	// Debug logs are already inside the uploaded bundle; no need to keep them on disk.
-	cleanupCmd := fmt.Sprintf("rm -f %s/logs/*.log %s/bundles/*.tar.gz %s/bundles/*.tar.xz", wlcBaseDir, wlcBaseDir, wlcBaseDir)
-	exec.Command("ssh", append(sshArgs(), sshTarget, cleanupCmd)...).Run() //nolint:errcheck
-	return remoteTraceLine(stderrBuf.String()), nil
+	_, _ = sshOutput("ssh", append(sshArgs(), sshTarget, remoteUploadCleanupCommand())...)
+	return remoteTraceLine(stderr), nil
+}
+
+// remoteUploadCleanupCommand removes a node's debug logs after a successful
+// upload; they are already inside the uploaded bundle. The node removes that
+// bundle itself, and bundles from earlier runs are not ours to delete.
+func remoteUploadCleanupCommand() string {
+	return maybeRemoteSudoShell("rm -f " + wlcBaseDir + "/logs/*.log")
 }
 
 // remoteTraceLine returns the status part of a node's end-of-run
@@ -8563,7 +9911,7 @@ func uploadCluster(hosts []string, displayNames map[string]string, selfPath, pro
 			sem <- struct{}{}
 			defer func() { <-sem }()
 			logf("  [%s] collecting and uploading...", display)
-			traceLine, err := uploadFromHost(host, display, selfPath, profile, from, to, 10*cmdTimeout, containerNames, sessionID, compression)
+			traceLine, err := uploadFromHost(host, display, selfPath, profile, from, to, cmdTimeout, containerNames, sessionID, compression)
 			mu.Lock()
 			done++
 			n := done
@@ -8588,7 +9936,8 @@ func uploadCluster(hosts []string, displayNames map[string]string, selfPath, pro
 }
 
 // writeArchive performs a local collection and writes to outPath (or stdout).
-func writeArchive(outPath string, toStdout bool, profile string, from, to time.Time, cmdTimeout, statsTimeout time.Duration, noStats, nodeOnly bool, containerNames []string, extraManifests []HostManifest, extraCmds []CommandSpec, compression string) {
+// It returns the write error that cut the bundle off, if there was one.
+func writeArchive(outPath string, toStdout bool, profile string, from, to time.Time, cmdTimeout, statsTimeout time.Duration, noStats, nodeOnly bool, containerNames []string, extraManifests []HostManifest, extraCmds []CommandSpec, compression string) error {
 	clusterName := getClusterName()
 	if globalAnonymizer.enabled {
 		clusterName = "weka-cluster"
@@ -8601,6 +9950,7 @@ func writeArchive(outPath string, toStdout bool, profile string, from, to time.T
 	archiveRoot := fmt.Sprintf("%s-weka-logs-%s%s", clusterName, ts, anonSuffix)
 
 	var outWriter io.Writer
+	var outFile *os.File
 	var outDesc string
 
 	archiveDone := func() {}
@@ -8608,19 +9958,19 @@ func writeArchive(outPath string, toStdout bool, profile string, from, to time.T
 		outWriter = os.Stdout
 		outDesc = "<stdout>"
 	} else {
-		f, err := os.Create(outPath)
+		f, done, err := createOutput(outPath)
 		if err != nil {
 			errorf("Cannot create output file %s: %v", outPath, err)
 			errorf("Tip: check write permissions or use --output /data/weka-logs.tar.gz")
 			exitProcess(1)
 		}
-		defer f.Close()
-		archiveDone = removeOnInterrupt(outPath)
+		archiveDone = done
+		outFile = f
 		outWriter = f
 		outDesc = outPath
 	}
 
-	cw, finalize, _ := newCompressedWriter(outWriter, compression, gzip.BestCompression)
+	cw, finalize, _ := newCompressedWriter(outWriter, compression)
 	tw := tar.NewWriter(cw)
 
 	// Always collect node-local data only. Cluster-wide commands (NodeLocal==false)
@@ -8644,30 +9994,12 @@ func writeArchive(outPath string, toStdout bool, profile string, from, to time.T
 
 	// When acting as orchestrator (not a --node-only sub-invocation), also run
 	// cluster-wide weka commands with proper stats throttle and store under cluster/.
-	var clusterTotal, clusterFailed int
+	var cluster clusterCmdInfo
 	if !nodeOnly {
-		if manifest.WekaDown {
-			clusterCmds := buildClusterWideCmds(profile, from, to)
-			warnf("[cluster] skipping %d cluster-wide commands (local container is down)", len(clusterCmds))
-		} else {
-			clusterTotal, clusterFailed = addClusterWideCmdsToArchive(tw, archiveRoot, profile, from, to, cmdTimeout, statsTimeout, noStats)
-		}
-		if len(extraCmds) > 0 {
-			phase(fmt.Sprintf("Extra commands (%d)", len(extraCmds)))
-			extraOutputs := runCommandsParallel(extraCmds, cmdTimeout, clusterCmdWorkers)
-			for i, spec := range extraCmds {
-				co := extraOutputs[i]
-				clusterTotal++
-				if co.result.Error != "" {
-					clusterFailed++
-					warnf("extra command %q failed (exit %d): %s", spec.Cmd, co.result.ExitCode, co.result.Error)
-				}
-				dest := filepath.Join(archiveRoot, "cluster", "extra", spec.Name+".txt")
-				if addErr := addBytesToArchive(tw, dest, commandFileContent(spec, co.out, co.result.Error)); addErr != nil {
-					warnf("could not add extra/%s to archive: %v", spec.Name, addErr)
-				}
-			}
-		}
+		cluster = addClusterWideCmdsToArchive(tw, archiveRoot, profile, from, to, cmdTimeout, statsTimeout, noStats, wekaSkipReason())
+		addExtraCmdsToArchive(tw, archiveRoot, extraCmds, cmdTimeout, &cluster)
+		manifest.ClusterCommands = &cluster
+		manifest.ClusterFallback = clusterFallbackReason
 	}
 
 	// Write manifest
@@ -8676,18 +10008,28 @@ func writeArchive(outPath string, toStdout bool, profile string, from, to time.T
 		_ = addBytesToArchive(tw, filepath.Join(archiveRoot, "collection_manifest.json"), manifestJSON)
 	}
 
-	if err := tw.Close(); err != nil {
-		errorf("Finalizing tar: %v", err)
-	}
-	if err := finalize(); err != nil {
-		errorf("Finalizing archive: %v", err)
-	}
+	err = finishBundle(tw, finalize, outFile)
 	archiveDone()
+	if err != nil {
+		reportIncomplete(outDesc, err)
+		return err
+	}
 
 	logf("\nCollection complete → %s", outDesc)
-	logf("  Commands: %d total, %d failed", manifest.TotalCommands+clusterTotal, manifest.FailedCommands+clusterFailed)
-	logf("  Files:    %d collected, %d failed",
-		manifest.CollectedFiles, manifest.FailedFiles)
+	logf("  Commands: %d total, %d failed", manifest.TotalCommands+cluster.Total, manifest.FailedCommands+cluster.Failed)
+	logf("  Files:    %d collected, %d skipped, %d failed",
+		manifest.CollectedFiles, manifest.TotalFiles-manifest.CollectedFiles-manifest.FailedFiles, manifest.FailedFiles)
+	if skipped := manifest.SkippedCommands + cluster.Skipped; manifest.WekaDown {
+		warnf("  WEKA:     not available, %d commands skipped", skipped)
+	} else if skipped > 0 {
+		warnf("  WEKA:     %s, %d commands skipped", skipNoLogin, skipped)
+	}
+	if manifest.ClusterFallback != "" {
+		warnf("  Cluster:  only this host was collected: %s", manifest.ClusterFallback)
+	}
+	if manifest.NotRoot {
+		warnf("  Access:   not root, so files and output that only root can read are missing")
+	}
 	if manifest.Traces != nil {
 		logf("  Traces:   %s", traceResultLine(manifest.Traces))
 	}
@@ -8696,18 +10038,17 @@ func writeArchive(outPath string, toStdout bool, profile string, from, to time.T
 			logf("  Size:     %d KB", info.Size()/1024)
 		}
 	}
+	return nil
 }
 
 // addClusterWideCmdsToArchive runs cluster-wide weka commands (NodeLocal==false,
 // identical output on every node) once from the orchestrator and writes results
 // under archiveRoot/cluster/weka/. Stats commands are throttled to statsWorkers
 // concurrent requests to protect the management plane on large clusters.
-// Returns (total, failed) command counts for the caller's summary.
-func addClusterWideCmdsToArchive(tw *tar.Writer, archiveRoot, profile string, from, to time.Time, cmdTimeout, statsTimeout time.Duration, noStats bool) (totalCmds, failedCmds int) {
+// With a skipReason only the commands that need neither a login nor a running
+// WEKA are run.
+func addClusterWideCmdsToArchive(tw *tar.Writer, archiveRoot, profile string, from, to time.Time, cmdTimeout, statsTimeout time.Duration, noStats bool, skipReason string) (info clusterCmdInfo) {
 	clusterCmds := buildClusterWideCmds(profile, from, to)
-	if len(clusterCmds) == 0 {
-		return 0, 0
-	}
 
 	if noStats {
 		var filtered []CommandSpec
@@ -8720,9 +10061,12 @@ func addClusterWideCmdsToArchive(tw *tar.Writer, archiveRoot, profile string, fr
 			logf("  [cluster] skipping %d weka stats commands (--no-stats)", n)
 		}
 		clusterCmds = filtered
-		if len(clusterCmds) == 0 {
-			return 0, 0
-		}
+	}
+	if skipReason != "" {
+		all := len(clusterCmds)
+		clusterCmds = slices.DeleteFunc(clusterCmds, func(s CommandSpec) bool { return !s.LocalOnly })
+		info.Skipped, info.SkipReason = all-len(clusterCmds), skipReason
+		logf("  [cluster] skipping %d cluster-wide commands: %s", info.Skipped, skipReason)
 	}
 
 	var nonStatsCmds, wekStatsCmds []CommandSpec
@@ -8756,11 +10100,11 @@ func addClusterWideCmdsToArchive(tw *tar.Writer, archiveRoot, profile string, fr
 		}
 	}
 
-	totalCmds = len(clusterCmds)
+	info.Total = len(clusterCmds)
 	for i, spec := range clusterCmds {
 		co := clusterOutputs[i]
 		if co.result.Error != "" {
-			failedCmds++
+			info.Failed++
 			if spec.Profile != "" {
 				vlogf("[cluster] command %q failed (exit %d): %s", spec.Name, co.result.ExitCode, co.result.Error)
 			} else {
@@ -8777,13 +10121,36 @@ func addClusterWideCmdsToArchive(tw *tar.Writer, archiveRoot, profile string, fr
 			warnf("[cluster] could not add %s to archive: %v", spec.Name, addErr)
 		}
 	}
-	return totalCmds, failedCmds
+	return info
+}
+
+// addExtraCmdsToArchive runs the --extra-commands and counts them in info.
+func addExtraCmdsToArchive(tw *tar.Writer, archiveRoot string, extraCmds []CommandSpec, cmdTimeout time.Duration, info *clusterCmdInfo) {
+	if len(extraCmds) == 0 {
+		return
+	}
+	phase(fmt.Sprintf("Extra commands (%d)", len(extraCmds)))
+	extraOutputs := runCommandsParallel(extraCmds, cmdTimeout, clusterCmdWorkers)
+	for i, spec := range extraCmds {
+		co := extraOutputs[i]
+		info.Total++
+		if co.result.Error != "" {
+			info.Failed++
+			warnf("extra command %q failed (exit %d): %s", spec.Cmd, co.result.ExitCode, co.result.Error)
+		}
+		dest := filepath.Join(archiveRoot, "cluster", "extra", spec.Name+".txt")
+		if addErr := addBytesToArchive(tw, dest, commandFileContent(spec, co.out, co.result.Error)); addErr != nil {
+			warnf("could not add extra/%s to archive: %v", spec.Name, addErr)
+		}
+	}
 }
 
 // writeMergedArchive merges results from all cluster hosts into a single archive.
 //
-// It returns the number of hosts whose data made it into the bundle.
-func writeMergedArchive(outPath string, toStdout bool, results []HostResult, profile string, from, to time.Time, cmdTimeout, statsTimeout time.Duration, noStats bool, collectionStart time.Time, extraCmds []CommandSpec, compression string) int {
+// It returns the number of hosts whose data made it into the bundle. The error
+// is set if the bundle was cut off by a write error or if host archives were
+// kept: a host archive is deleted only when all of it is in the bundle.
+func writeMergedArchive(outPath string, toStdout bool, results []HostResult, profile string, from, to time.Time, cmdTimeout, statsTimeout time.Duration, noStats bool, collectionStart time.Time, extraCmds []CommandSpec, compression string) (int, error) {
 	clusterName := getClusterName()
 	if globalAnonymizer.enabled {
 		clusterName = "weka-cluster"
@@ -8795,51 +10162,41 @@ func writeMergedArchive(outPath string, toStdout bool, results []HostResult, pro
 	}
 	archiveRoot := fmt.Sprintf("%s-weka-logs-%s%s", clusterName, ts, anonSuffix)
 
-	var outWriter io.Writer
-	var outDesc string
+	out, outDesc := os.Stdout, "<stdout>"
+	var outFile *os.File
 
 	archiveDone := func() {}
-	if toStdout {
-		outWriter = os.Stdout
-		outDesc = "<stdout>"
-	} else {
-		f, err := os.Create(outPath)
+	if !toStdout {
+		f, done, err := createOutput(outPath)
 		if err != nil {
 			errorf("Cannot create output file %s: %v", outPath, err)
 			errorf("Tip: check write permissions or use --output /data/weka-logs.tar.gz")
+			reportKeptArchives(results)
 			exitProcess(1)
 		}
-		defer f.Close()
-		archiveDone = removeOnInterrupt(outPath)
-		outWriter = f
+		archiveDone = done
+		out, outFile = f, f
 		outDesc = outPath
 	}
 
-	// DefaultCompression (level 6) for the merge pass: the content is raw log
-	// data just like the per-node archives, compresses well at any level, and
-	// level 9 costs 3-4x more CPU for <5% size benefit — too expensive on a
-	// live Weka node receiving parallel SSH streams from the whole cluster.
-	cw, finalize, _ := newCompressedWriter(outWriter, compression, gzip.DefaultCompression)
+	if compression == "xz" && !toStdout {
+		var size int64
+		for _, r := range results {
+			if info, err := os.Stat(r.TempFile); r.Err == nil && err == nil {
+				size += info.Size()
+			}
+		}
+		if err := checkMergeSpace(outPath, size); err != nil {
+			warnf("%v for xz, which needs room for all hosts at once. Using gzip, the name of the bundle stays as it is.", err)
+			compression = "gzip"
+		}
+	}
+	cw, finalize, _ := newCompressedWriter(out, compression)
 	tw := tar.NewWriter(cw)
 
 	// ── run cluster-wide weka commands once on the orchestrator ───────────
-	addClusterWideCmdsToArchive(tw, archiveRoot, profile, from, to, cmdTimeout, statsTimeout, noStats)
-
-	// ── run extra commands on the orchestrator ────────────────────────────
-	if len(extraCmds) > 0 {
-		phase(fmt.Sprintf("Extra commands (%d)", len(extraCmds)))
-		extraOutputs := runCommandsParallel(extraCmds, cmdTimeout, clusterCmdWorkers)
-		for i, spec := range extraCmds {
-			co := extraOutputs[i]
-			if co.result.Error != "" {
-				warnf("extra command %q failed (exit %d): %s", spec.Cmd, co.result.ExitCode, co.result.Error)
-			}
-			dest := filepath.Join(archiveRoot, "cluster", "extra", spec.Name+".txt")
-			if addErr := addBytesToArchive(tw, dest, commandFileContent(spec, co.out, co.result.Error)); addErr != nil {
-				warnf("could not add extra/%s to archive: %v", spec.Name, addErr)
-			}
-		}
-	}
+	cluster := addClusterWideCmdsToArchive(tw, archiveRoot, profile, from, to, cmdTimeout, statsTimeout, noStats, wekaSkipReason())
+	addExtraCmdsToArchive(tw, archiveRoot, extraCmds, cmdTimeout, &cluster)
 
 	type hostFailure struct {
 		Host   string `json:"host"`
@@ -8848,70 +10205,129 @@ func writeMergedArchive(outPath string, toStdout bool, results []HostResult, pro
 	var succeeded, failed int
 	var failedHosts []string
 	var failedReasons []hostFailure
+	// What the manifest of a host says about its data. The key is the host's
+	// folder in the bundle.
+	type hostStatus struct {
+		WekaDown        bool `json:"weka_down,omitempty"`
+		WekaNoAuth      bool `json:"weka_no_auth,omitempty"`
+		NotRoot         bool `json:"not_root,omitempty"`
+		FailedCommands  int  `json:"failed_commands"`
+		SkippedCommands int  `json:"skipped_commands,omitempty"`
+		FailedFiles     int  `json:"failed_files"`
+	}
+	statuses := map[string]*hostStatus{}
+	var hostCmdsFailed, hostFilesFailed int
+	var wekaGaps []string
 	traces := map[string]*TraceResult{}
 	var traceProblems []string
 
+	hostFailed := func(host string, err error, stderr string) {
+		failed++
+		failedHosts = append(failedHosts, host)
+		failedReasons = append(failedReasons, hostFailure{host, err.Error()})
+		errorf("[%s] FAILED: %v", host, err)
+		// Write a placeholder error file so the host is visible in the archive
+		errContent := fmt.Sprintf("Collection failed for host %s\nError: %v\n", host, err)
+		if stderr != "" {
+			errContent += "\nRemote output:\n" + stderr + "\n"
+		}
+		_ = addBytesToArchive(tw, filepath.Join(archiveRoot, "hosts", host, "COLLECTION_FAILED.txt"), []byte(errContent))
+	}
+
+	// flush writes out everything merged so far, so that a full disk shows
+	// before a host archive is deleted. xz cannot do that: with xz the host
+	// archives are deleted at the end.
+	gz, canFlush := cw.(*gzip.Writer)
+	fi, statErr := out.Stat()
+	outIsFile := statErr == nil && fi.Mode().IsRegular()
+	flush := func() error {
+		if err := tw.Flush(); err != nil || !canFlush {
+			return err
+		}
+		if err := gz.Flush(); err != nil || !outIsFile {
+			return err
+		}
+		return out.Sync()
+	}
+
+	var kept, merged []HostResult
+	writeErr := flush()
 	for _, r := range results {
 		if r.Err != nil {
-			failed++
-			failedHosts = append(failedHosts, r.Host)
-			failedReasons = append(failedReasons, hostFailure{r.Host, r.Err.Error()})
-			errorf("[%s] FAILED: %v", r.Host, r.Err)
-			// Write a placeholder error file so the host is visible in the archive
-			errContent := []byte(fmt.Sprintf("Collection failed for host %s\nError: %v\n", r.Host, r.Err))
-			if r.Stderr != "" {
-				errContent = append(errContent, []byte("\nRemote output:\n"+r.Stderr+"\n")...)
+			hostFailed(r.Host, r.Err, r.Stderr)
+			continue
+		}
+		if writeErr != nil {
+			kept = append(kept, r)
+			continue
+		}
+		var size int64
+		if info, err := os.Stat(r.TempFile); err == nil {
+			size = info.Size()
+		}
+		if outIsFile && !toStdout {
+			if err := checkMergeSpace(outPath, size); err != nil {
+				hostFailed(r.Host, fmt.Errorf("not merged: %w", err), "")
+				kept = append(kept, r)
+				continue
 			}
-			_ = addBytesToArchive(tw,
-				filepath.Join(archiveRoot, "hosts", r.Host, "COLLECTION_FAILED.txt"),
-				errContent)
-			continue
 		}
-		// Open temp file, merge, then delete — only one host archive in memory at a time.
-		f, openErr := os.Open(r.TempFile)
-		if openErr != nil {
-			errorf("[%s] failed to open temp archive %s: %v", r.Host, r.TempFile, openErr)
-			failed++
-			failedHosts = append(failedHosts, r.Host)
-			failedReasons = append(failedReasons, hostFailure{r.Host, "open host archive: " + openErr.Error()})
-			os.Remove(r.TempFile)
-			continue
-		}
-		stat, _ := f.Stat()
 		if globalAnonymizer.enabled {
-			logf("  [%s] anonymizing and merging (%d KB)...", r.Host, stat.Size()/1024)
+			logf("  [%s] anonymizing and merging (%d KB)...", r.Host, size/1024)
 		}
 		mergeStart := time.Now()
-		hostManifest, mergeErr := mergeArchive(tw, f, archiveRoot)
-		f.Close()
-		os.Remove(r.TempFile)
-		if mergeErr != nil {
-			errorf("[%s] failed to merge archive: %v", r.Host, mergeErr)
-			failed++
-			failedHosts = append(failedHosts, r.Host)
-			failedReasons = append(failedReasons, hostFailure{r.Host, "merge host archive: " + mergeErr.Error()})
+		var hostManifest *HostManifest
+		f, mergeErr := os.Open(r.TempFile)
+		if mergeErr == nil {
+			hostManifest, mergeErr = mergeArchive(tw, f, archiveRoot)
+			f.Close()
+		}
+		writeErr = flush()
+		stopIfInterrupted() // the archive may be gone, that is no failed host
+		if writeErr != nil {
+			errorf("[%s] not merged: %v", r.Host, writeErr)
+			kept = append(kept, r)
 			continue
+		}
+		if mergeErr != nil {
+			hostFailed(r.Host, mergeErr, "")
+			kept = append(kept, r)
+			continue
+		}
+		if canFlush {
+			os.Remove(r.TempFile)
+		} else {
+			merged = append(merged, r)
 		}
 		succeeded++
 		if globalAnonymizer.enabled {
-			logf("  [%s] merged OK (%d KB, %s)", r.Host, stat.Size()/1024, time.Since(mergeStart).Round(time.Second))
+			logf("  [%s] merged OK (%d KB, %s)", r.Host, size/1024, time.Since(mergeStart).Round(time.Second))
 		} else {
-			logf("  [%s] merged OK (%d KB)", r.Host, stat.Size()/1024)
+			logf("  [%s] merged OK (%d KB)", r.Host, size/1024)
+		}
+		// Key by the host's directory name in the bundle (hosts/<name>/),
+		// which --anonymize maps to a unique placeholder; masked IPs
+		// (x.x.x.5) can collide.
+		key := r.Host
+		if hostManifest != nil && isSafePathComponent(hostManifest.Hostname) {
+			key = hostManifest.Hostname
+		}
+		if globalAnonymizer.enabled {
+			key = string(globalAnonymizer.Apply([]byte(key)))
+		}
+		for base, n := key, 2; statuses[key] != nil; n++ {
+			key = fmt.Sprintf("%s#%d", base, n)
+		}
+		statuses[key] = &hostStatus{}
+		if m := hostManifest; m != nil {
+			*statuses[key] = hostStatus{m.WekaDown, m.WekaNoAuth, m.NotRoot, m.FailedCommands, m.SkippedCommands, m.FailedFiles}
+			hostCmdsFailed += m.FailedCommands
+			hostFilesFailed += m.FailedFiles
+			if gap := m.wekaGap(); gap != "" {
+				wekaGaps = append(wekaGaps, fmt.Sprintf("%s (%s)", key, gap))
+			}
 		}
 		if tr := hostTraceResult(r.Host, hostManifest); tr != nil {
-			// Key by the host's directory name in the bundle (hosts/<name>/),
-			// which --anonymize maps to a unique placeholder; masked IPs
-			// (x.x.x.5) can collide.
-			key := r.Host
-			if hostManifest != nil && isSafePathComponent(hostManifest.Hostname) {
-				key = hostManifest.Hostname
-			}
-			if globalAnonymizer.enabled {
-				key = string(globalAnonymizer.Apply([]byte(key)))
-			}
-			for base, n := key, 2; traces[key] != nil; n++ {
-				key = fmt.Sprintf("%s#%d", base, n)
-			}
 			traces[key] = tr
 			if tr.Status == "skipped" && tr.Reason == traceSkipReason {
 				// Run-level skip: reported once at the end, not per host.
@@ -8935,8 +10351,11 @@ func writeMergedArchive(outPath string, toStdout bool, results []HostResult, pro
 		Failed      int                     `json:"failed"`
 		FailedHosts []string                `json:"failed_hosts,omitempty"`
 		FailReasons []hostFailure           `json:"failed_reasons,omitempty"`
+		DownHosts   []string                `json:"skipped_down_hosts,omitempty"`
 		Traces      map[string]*TraceResult `json:"traces,omitempty"`
 		TraceSkip   string                  `json:"traces_skipped,omitempty"`
+		HostStatus  map[string]*hostStatus  `json:"host_status,omitempty"`
+		ClusterCmds clusterCmdInfo          `json:"cluster_commands"`
 	}
 	summary := clusterSummary{
 		CollectedAt: time.Now(),
@@ -8945,6 +10364,9 @@ func writeMergedArchive(outPath string, toStdout bool, results []HostResult, pro
 		Succeeded:   succeeded,
 		Failed:      failed,
 		FailedHosts: failedHosts,
+		DownHosts:   skippedDownHosts,
+		HostStatus:  statuses,
+		ClusterCmds: cluster,
 	}
 	if len(traces) > 0 {
 		summary.Traces = traces
@@ -8960,13 +10382,19 @@ func writeMergedArchive(outPath string, toStdout bool, results []HostResult, pro
 	summaryJSON, _ := json.MarshalIndent(summary, "", "  ")
 	_ = addBytesToArchive(tw, filepath.Join(archiveRoot, "cluster_summary.json"), summaryJSON)
 
-	if err := tw.Close(); err != nil {
-		errorf("Finalizing tar: %v", err)
-	}
-	if err := finalize(); err != nil {
-		errorf("Finalizing archive: %v", err)
+	err := finishBundle(tw, finalize, outFile)
+	if err == nil {
+		err = writeErr // the disk did not confirm the data
 	}
 	archiveDone()
+	if err != nil {
+		reportIncomplete(outDesc, err)
+		reportKeptArchives(append(merged, kept...))
+		return succeeded, err
+	}
+	for _, r := range merged {
+		os.Remove(r.TempFile)
+	}
 
 	elapsed := time.Since(collectionStart).Round(time.Second)
 	logf("\nCluster collection complete → %s", outDesc)
@@ -8974,6 +10402,16 @@ func writeMergedArchive(outPath string, toStdout bool, results []HostResult, pro
 	if len(failedHosts) > 0 {
 		logf("  Failed:   %s", strings.Join(failedHosts, ", "))
 		logf("  Tip: check SSH access and ensure weka-log-collector binary is at the expected path on failed hosts.")
+	}
+	if text := downHostsText(); text != "" {
+		warnf("  Not collected: %s", text)
+	}
+	logf("  Commands: cluster-wide %d total, %d failed; on the hosts %d failed (and %d files)", cluster.Total, cluster.Failed, hostCmdsFailed, hostFilesFailed)
+	if cluster.Skipped > 0 {
+		warnf("  WEKA:     %s, %d cluster-wide commands skipped", cluster.SkipReason, cluster.Skipped)
+	}
+	if len(wekaGaps) > 0 {
+		warnf("  WEKA data is missing from %d host(s): %s", len(wekaGaps), strings.Join(wekaGaps, ", "))
 	}
 	if len(traces) > 0 && traceSkipReason == "" {
 		logf("  Traces:   %d host(s) reported, %d with problems", len(traces), len(traceProblems))
@@ -8993,7 +10431,53 @@ func writeMergedArchive(outPath string, toStdout bool, results []HostResult, pro
 	if succeeded == 0 {
 		errorf("No host data was collected (%d host(s) failed). The bundle holds only cluster-wide output and the failure list.", failed)
 	}
-	return succeeded
+	if len(kept) > 0 {
+		reportKeptArchives(kept)
+		return succeeded, fmt.Errorf("%d host archive(s) not merged", len(kept))
+	}
+	return succeeded, nil
+}
+
+// mergeReserveMB is what checkMergeSpace leaves free for the rest of the bundle.
+const mergeReserveMB = 20
+
+// checkMergeSpace returns an error if the disk of the bundle has no room for
+// host archives of size bytes, which need about the same space in the bundle.
+func checkMergeSpace(outPath string, size int64) error {
+	di, err := checkDiskSpace(filepath.Dir(outPath))
+	need := uint64(size)>>20 + mergeReserveMB
+	if err != nil || di.AvailMB >= need {
+		return nil
+	}
+	return fmt.Errorf("only %d MB free on %s, need about %d MB", di.AvailMB, di.Path, need)
+}
+
+// reportKeptArchives prints the host archives that are still on this host. From
+// here on they also stay if the run ends early.
+func reportKeptArchives(results []HostResult) {
+	var lines []string
+	for _, r := range results {
+		if info, err := os.Stat(r.TempFile); r.Err == nil && err == nil {
+			if r.keep != nil {
+				r.keep()
+			}
+			if f, err := os.Open(r.TempFile); err == nil {
+				giveToSudoUser(f)
+				f.Close()
+			}
+			lines = append(lines, fmt.Sprintf("  %s  (host %s, %d KB)", r.TempFile, r.Host, info.Size()/1024))
+		}
+	}
+	if len(lines) == 0 {
+		return
+	}
+	errorf("%d host archive(s) are not completely in the bundle and stay on this host. Copy them together with the bundle, then delete them:", len(lines))
+	for _, l := range lines {
+		errorf("%s", l)
+	}
+	if globalAnonymizer.enabled {
+		errorf("  These files are not anonymized.")
+	}
 }
 
 // hostTraceResult returns the trace outcome for one merged host: from its
@@ -9053,7 +10537,8 @@ OPTIONS
   --upload             Upload archive to Weka Home (requires weka cloud enabled)
   --upload-file FILE   Upload a specific file to Weka Home (must be under /opt/weka/weka-log-collector, ≤50 MB, .tar.gz/.tar.xz/.log/.txt/.json/.out)
   --extra-commands     Run extra commands from /opt/weka/weka-log-collector/extra-commands (orchestrator only)
-  --cmd-timeout DUR    Per-command timeout (default: 120s)
+  --cmd-timeout DUR    Time limit per command (default: 120s); the command and
+                       everything it started are stopped
   --no-shell-history   Skip collecting /root/.bash_history from nodes (history may contain credentials or tokens)
   --force              Override the run lock (use only when an earlier run is known to be hung)
   --verbose            Detailed per-file/command progress

@@ -11,7 +11,7 @@
 #   System:    rm, rmdir, dd, mkfs, mkfs.*, shred, wipefs, fdisk, parted, gdisk,
 #              sgdisk, reboot, shutdown, halt, poweroff
 #   Weka:      weka cluster stop-io/start-io/update,
-#              weka cluster container deactivate/remove/requested-action,
+#              weka cluster container deactivate/remove/requested-action/resources,
 #              weka cluster drive deactivate/remove,
 #              weka local stop/restart/reset-data,
 #              weka fs remove, weka fs group remove,
