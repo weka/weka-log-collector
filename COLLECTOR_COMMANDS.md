@@ -2,6 +2,10 @@
 
 Generated: 2026-05-08
 
+> This is a gap analysis from that date and is not updated. Most of the commands
+> below have been added since: see `COMMANDS.txt` and `main.go` for what is
+> collected today.
+
 This document identifies system commands and weka CLI commands that the TA tool
 scripts (`weka-tools/install/scripts.d/ta/`) use for analysis, but which are NOT
 currently captured by `weka-log-collector`. Only commands whose output would be

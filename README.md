@@ -137,7 +137,7 @@ Flags:
   --clients            Include client nodes in cluster collection (default: backends only)
   --clients-only       Collect from client nodes only (skip backends)
   --extra-commands     Run extra commands from /opt/weka/weka-log-collector/extra-commands
-  --cmd-timeout        Timeout per command (default: 120s)
+  --cmd-timeout        Time limit per command (default: 120s); the command and everything it started are stopped
   --cluster-cmd-workers  Max parallel non-stats cluster-wide weka commands, 1–16 (default: 8; weka stats are always capped at 2 regardless)
   --verbose            Print detailed progress for every file and command
   --version            Print version and exit
@@ -219,11 +219,17 @@ weka-log-collector --upload-file weka-logs-2026-04-20.tar.gz
 
 **System log files** — `/var/log/messages*`, `secure*`, `cron*`, `syslog*`, `kern.log*`, `audit/audit.log*`, `cloud-init*`, `dnf/yum.log*` — active files always; rotated variants kept only when their mtime falls inside the time window
 
+> **Compressed logs:** a `.gz` is unpacked in memory, so that its text can be redacted, and stored without the `.gz` suffix (as `.unpacked` if a file with that name exists too). Of a damaged one the readable part is kept, and of a very large one the first 512 MB. Logs compressed with xz, zstd or bzip2 are **not collected**, because the tool cannot unpack and redact them; copy them by hand if you need them. Each case is a warning in the run and an entry in `collection_manifest.json`.
+
 **Weka container logs** — full `/opt/weka/logs/` tree: syslog, output, events, shelld, trace-server, nginx, supervisord, pacemaker, corosync, pcsd, wtracer — all containers; rotated variants windowed by mtime
 
 **Vendor/driver logs** — `/var/log/mlnx/*.log*`, Weka kernel driver build logs
 
-Every host directory includes a `collection_manifest.json` with counts of commands run, files collected, and any failures.
+Every host directory includes a `collection_manifest.json` with counts of commands run, files collected, and any failures. See [Exit codes and gaps in a bundle](#exit-codes-and-gaps-in-a-bundle) for the fields that say what is missing.
+
+WEKA commands need a login (`weka user login`, as root if you use `sudo`). The tool asks for it once, with `weka status`. Without a login, or if WEKA is down on the host, it runs only what works without the cluster (the version commands, cfgdump and the `weka local` commands of the default profile), says so, and collects everything else as usual.
+
+The journal is collected for the time window. If it starts later than the window, or has no entries for it, the run prints a warning with the time of its oldest entry.
 
 > Commands that are expected to fail on some distros or node types (e.g. `chronyc` on systems using ntpd, `ofed_info` on nodes without OFED) are automatically excluded from the failure count so the manifest accurately reflects real problems.
 
@@ -242,9 +248,11 @@ Use `--container-id` to scope to specific nodes, `--clients` to include client n
 
 > **Note:** `--clients` and `--clients-only` can significantly increase collection size — each client host adds roughly the same log volume as a backend. Only use it when investigating a client-side issue (e.g. Kubernetes/CSI clients, NFS/SMB clients). For most support cases, leave it off.
 
-> **Failed hosts:** every discovered host is listed in the bundle. A host that could not be deployed to or collected from gets `hosts/<host>/COLLECTION_FAILED.txt` and an entry in `failed_hosts` / `failed_reasons` in `cluster_summary.json`. The run exits non-zero (1) when no host could be collected; a partial run still exits 0, so check the summary.
+> **Failed hosts:** every discovered host is listed in the bundle. A host that could not be deployed to or collected from gets `hosts/<host>/COLLECTION_FAILED.txt` and an entry in `failed_hosts` / `failed_reasons` in `cluster_summary.json`. The run exits non-zero (1) when no host could be collected; a partial run still exits 0, so check the summary. A host that does not answer any more during its run is given up after about 2 minutes. An archive that arrives cut off or damaged also counts as a failed host: what can be read of it is merged, `COLLECTION_FAILED.txt` names the file in which it ends, and the run keeps the archive and exits 1.
 
-> **Signal handling:** If you press Ctrl+C during cluster collection, the tool will SSH to all active remote nodes, kill any running collection processes, and clean up the temporary binary before exiting.
+> **Hosts that are DOWN:** a host without a container that is UP is not contacted. It is named in a warning, at the end of the run and in `skipped_down_hosts` in `cluster_summary.json`. To collect one anyway, use `--host <ip>`.
+
+> **Stopping a run:** Ctrl+C, SIGTERM, a closed terminal or lost SSH session (unless started with `nohup`), and an output that nobody reads any more (for example after `2>&1 | head`) stop the run. It stops its commands, stops the collector on every host it was copied to, and removes the copied binaries, all temporary files and the unfinished bundle. Then it exits 1. This can take up to a minute; a second Ctrl+C does not cut it short. Hosts that could not be cleaned up are named. Without `--upload`, a node also stops by itself when the connection to the collecting host is gone, for example because that process was killed. With `--output - --compression xz` a run whose bundle nobody reads goes on and says `Bundle INCOMPLETE` at its end. `kill -9` of the collecting process leaves no time to clean up: `/opt/weka/weka-log-collector/*-<pid>` and `/tmp/wlc-deploy-<pid>-*` can stay on the hosts, and `/tmp/wlc-host-*` on the collecting host.
 
 ### Large clusters (50+ nodes)
 
@@ -252,7 +260,7 @@ The default settings are tuned for small-to-medium clusters. For large clusters:
 
 - **Always use `--start-time`** — without a time window, log collection per node can be very large. A 2–4 hour window is recommended for incident collection.
 - **Set `--output` to a filesystem with enough space** — the default `/opt/weka/weka-log-collector/bundles/` may be limited. A 180-node cluster with a 2-hour window typically produces 5–15 GB.
-- **Increase `--cmd-timeout`** — on busy large clusters, commands like `weka events` can take longer than the default 120s.
+- **Increase `--cmd-timeout`** — on busy large clusters, commands like `weka events` can take longer than the default 120s. It applies on every host too, and the time limit for the whole run of a host grows with it.
 
 ```bash
 # Recommended for large clusters (100+ nodes)
@@ -280,6 +288,8 @@ Both current binaries are built from the WEKA source tree (`scripts/tracing/trac
 
 - `--start-time` is **required** — traces have no safe default window.
 - Time window (`--end-time` minus `--start-time`) must be **≤ 1 hour** (one minute of slack, so `--start-time -1h` works). If the window is larger, or if `--start-time` is omitted, trace collection is skipped with a `[WARN]`, recorded as `"status": "skipped"` in the manifest and summary; the rest of log collection continues normally.
+
+- The trace status is `ok`, `no_shards`, `failed`, `timeout`, `skipped` or `partial`. `partial` means that traces were collected, but that there is no trace data for the window, or none from before its start, so its beginning may be missing. The reason is printed and in the manifest. `ok` does not prove that the whole window is covered: gaps in the middle, at the end or of a single process are not detected.
 
 ### Filter expressions
 
@@ -466,6 +476,8 @@ The tool automatically discovers Weka namespaces by querying the `wekacluster` C
 
 A `collection_manifest.json` at the bundle root records the total commands run, failed commands, and timestamps.
 
+With `--upload`, the bundle is copied into a pod and uploaded from there. The run waits until the pod says that the upload is done; a kubectl call that fails in between is tried again. The copy is removed from the pod at the end, also after Ctrl+C or an error. If that fails, the run prints the path in the pod.
+
 ### Bundle output
 
 The k8s bundle is structured as:
@@ -543,7 +555,7 @@ weka-log-collector --start-time -2h --upload
 weka-log-collector --local --upload
 ```
 
-A failed upload exits non-zero (1) for `--local --upload` and `k8s --upload`, and for cluster `--upload` when no node uploaded; the local bundle is kept. With `--collect-traces`, each node gets extra time (`--trace-timeout` plus 75 minutes) for the trace step and for uploading the larger archive (about 1 GB at the uploader's own pace), and its trace outcome is printed as it finishes.
+A failed upload exits non-zero (1) for `--local --upload` and `k8s --upload`, and for cluster `--upload` when no node uploaded; the local bundle is kept. If a cluster run with `--upload` is stopped, or a node reaches its time limit, the node removes its own bundle. With `--collect-traces`, each node gets extra time (`--trace-timeout` plus 75 minutes) for the trace step and for uploading the larger archive (about 1 GB at the uploader's own pace), and its trace outcome is printed as it finishes.
 
 You can also upload a previously collected file:
 
@@ -559,7 +571,7 @@ weka-log-collector --upload-file /opt/weka/weka-log-collector/bundles/mycluster-
 3. The uploader daemon detects the symlink via inotify and uploads to `api.home.weka.io`
 4. Symlink is cleaned up on success
 
-> If the cluster uses **Local Weka Home (LWH)**, the tool will warn that LWH → Cloud Weka Home forwarding may not be configured.
+> The `Target:` line shows where the archive goes. If the cluster uses **Local Weka Home (LWH)**, it is uploaded there; the tool does not check whether that LWH forwards to Cloud Weka Home.
 
 ### Distributed upload (`--upload` in cluster mode)
 
@@ -608,6 +620,44 @@ Place custom shell commands in `/opt/weka/weka-log-collector/extra-commands` (on
 
 ---
 
+## Exit codes and gaps in a bundle
+
+| Code | When | Bundle |
+|---|---|---|
+| 0 | The bundle is complete, and uploaded if that was asked for | Kept. Removed after an upload, except by `k8s` |
+| 0 | Some hosts failed or are DOWN, some commands or traces failed, or there is no WEKA login | Kept. Read the end of the output or the fields below |
+| 1 | Bad arguments, another run is active, or the bundle cannot be created | None |
+| 1 | The run was stopped (Ctrl+C, SIGTERM, lost terminal) | Removed if it was unfinished |
+| 1 | A write failed: `Bundle INCOMPLETE` | Kept, but ends early, and not uploaded |
+| 1 | Host archives could not be merged completely | Kept, and so are these archives. Their paths are printed |
+| 1 | The file with the `--anonymize` mapping could not be written | Kept, but its placeholders cannot be decoded |
+| 1 | No host could be collected | Kept, with the cluster-wide output and the reasons |
+| 1 | The hosts of the cluster could not be listed, so only this host was collected | Kept |
+| 1 | The upload failed (in a cluster run: on every host) | Kept |
+| 2 | Unknown flag or a flag value that cannot be read | None |
+
+Fields that say what is missing. A field that does not apply is left out.
+
+| Field in `collection_manifest.json` | Meaning |
+|---|---|
+| `weka_down`, `weka_no_auth` | `weka status` failed, or needs a login |
+| `not_root` | The run was not started as root, so some files may be missing without an error |
+| `skipped_commands` | Number of WEKA commands of this host that were not run because of that |
+| `cluster_commands` | `--local`: `total`, `failed` and `skipped` cluster-wide commands, and the `skip_reason` |
+| `cluster_fallback_reason` | Why a cluster run has only this host |
+| `journal_oldest` | Time of the oldest entry of the system journal |
+| `traces.status`, `traces.reason` | See [Trace collection](#trace-collection) |
+| `traces.shards_in_window` | Trace files that were started in the window. The newest ones from before it are collected too |
+
+| Field in `cluster_summary.json` | Meaning |
+|---|---|
+| `failed_hosts`, `failed_reasons` | Hosts that could not be collected |
+| `skipped_down_hosts` | Hosts that were not contacted, because none of their containers is UP |
+| `host_status` | Per host: `weka_down`, `weka_no_auth`, `not_root`, `failed_commands`, `skipped_commands`, `failed_files` |
+| `cluster_commands` | As above |
+
+---
+
 ## Troubleshooting
 
 Every run writes a debug log to `/opt/weka/weka-log-collector/logs/weka-log-collector-<timestamp>.log`. The path is printed at startup:
@@ -616,7 +666,7 @@ Every run writes a debug log to `/opt/weka/weka-log-collector/logs/weka-log-coll
 Debug log: /opt/weka/weka-log-collector/logs/weka-log-collector-2026-04-20T11-05-00.log
 ```
 
-The log always includes verbose output (commands run, files collected/skipped, warnings, errors) regardless of the `--verbose` flag — useful for diagnosing issues after the fact without re-running.
+The log always includes verbose output (commands run, files collected/skipped, warnings, errors) regardless of the `--verbose` flag — useful for diagnosing issues after the fact without re-running. Messages are redacted like the bundle.
 
 ---
 
@@ -624,24 +674,33 @@ The log always includes verbose output (commands run, files collected/skipped, w
 
 Before writing, the tool checks:
 - At least 200 MB free on the output filesystem (local and each remote node)
+- At least 200 MB free in `TMPDIR` (default `/tmp`) on the node that runs a cluster collection, because the archives of all hosts pass through it, and on every node that collects traces. Without it a node leaves the traces out and collects the rest
 - Nodes with low disk space are warned but collection continues where possible
 
 Use `--output` to write to a different filesystem if space is tight.
+
+If a write to the bundle fails during the run, for example because the disk is full, the run says `Bundle INCOMPLETE` with the reason, does not upload the bundle and exits 1. The bundle ends early but stays on disk, because what it holds can still be unpacked. Only a node of a cluster run with `--upload` removes its own.
+
+In a cluster run the archive of each host waits in `TMPDIR` until it is merged, and is deleted only when all of it is in the bundle. If there is no room for one, or a write fails, the archives that are left stay there, the run prints their paths and exits 1. Each of them is a bundle of one host that can be used on its own; with `--anonymize` they are not anonymized yet. With `--compression xz` they can only be deleted at the end, so there must be room for all of them and the bundle at once; if there is not, the run says so and uses gzip.
+
+If the disk that holds `/opt/weka` is at the free-space limit of WEKA's trace retention, WEKA deletes its oldest traces to make room for what this tool writes there; point both `--output` and `TMPDIR` (temporary files, `/tmp` by default) to another disk to avoid that.
 
 ---
 
 ## Privacy & security
 
-This tool is designed to collect diagnostic data only — no credentials or secret values are ever included in the bundle.
+This tool is designed to collect diagnostic data only. Credentials are not collected on purpose, and those that appear in command output or logs are replaced by the rules below. The rules work on names and patterns, so they cannot guarantee that no secret is left.
 
 **What is deliberately excluded:**
 - Kubernetes Secret values — only names and types are collected (`NAME` + `TYPE` columns, no `.data`)
 - kubeconfig files
-- Environment variables from pods
-- Any files outside `/opt/weka/logs/` and `/opt/weka/data/`
 
-**Credential redaction (applied to every collected command output):**
-Any value whose key name contains a credential-like substring is automatically replaced with `[REDACTED]` before being written to the archive. This covers all weka CLI outputs (e.g. fields like `pcsPass`, `dbPass`, `join_secret`), system command outputs, k8s ConfigMaps, and extra-command outputs. Patterns matched: `password`, `passwd`, `pwd`, `pass` (catches camelCase like `pcsPass`, `dbPass`), `token`, `secret`, `api-key` / `api_key`, `auth`, `credential`, `private-key`, `access-key`, `signing-key`. JSON and YAML formatting is preserved exactly (only the value is replaced).
+**What is read outside `/opt/weka`:** system logs in `/var/log`, configuration files in `/etc` (e.g. `fstab`, `resolv.conf`, `sysctl.d`, with the `smbw` profile also `sssd.conf`), `/proc` including the command line of every process, and the last 1000 lines of root's shell history (`--no-shell-history` skips the history). In Kubernetes mode, pod descriptions and resource YAML include the environment variables of the pods.
+
+**Never redacted:** trace archives (`--collect-traces`) and other binary files such as `atop.stats`. They are stored as they are; an atop file holds process command lines.
+
+**Credential redaction (applied to command output, logs and the tool's own messages):**
+Any value whose key name contains a credential-like substring is automatically replaced with `[REDACTED]` before being written to the archive. This covers all weka CLI outputs (e.g. fields like `pcsPass`, `dbPass`, `join_secret`), system command outputs, k8s ConfigMaps, and extra-command outputs. Patterns matched: `password`, `passwd`, `pwd`, `pass` (catches camelCase like `pcsPass`, `dbPass`), `token`, `secret`, `api-key` / `api_key`, `auth`, `credential`, `private-key`, `access-key`, `signing-key`, and names ending in `master…key`, `wrapped…key` or `role-id`. Also replaced whatever their key name: private key blocks (`BEGIN … PRIVATE KEY`), logins in URLs (`http://user:password@host`), `Authorization` headers, credential command-line options, passwords given to the weka CLI as an argument, and password options of common tools (`sshpass -p`, `curl -u`, `ldapsearch -w`, `ipmitool -P`, `mysql -p`, …). Linux audit records (`EXECVE`, `PROCTITLE`, `USER_CMD`) are decoded, and their arguments replaced if the command line holds a credential. In JSON an array is replaced as a whole, and for passwords and keys a nested object too. In Kubernetes output the `value` that follows a credential-named `name` (a pod's environment variable) is replaced as well. JSON and YAML formatting is preserved exactly (only the value is replaced).
 
 **What IS in the bundle that you should be aware of:**
 - Pod logs and container logs — may contain hostnames, IP addresses, filesystem paths, and internal service URLs
@@ -650,6 +709,14 @@ Any value whose key name contains a credential-like substring is automatically r
 - Kubernetes node names, namespace names, and pod names
 
 **Recommendation:** Review the bundle before sharing externally, especially if the cluster handles regulated data. The bundle can be inspected with `tar -tzf <bundle>.tar.gz` and individual files extracted for review.
+
+### File permissions
+
+Bundles, debug logs, anonymization keys and the temporary copy for an upload are created with mode `0600`. An output file that already exists is replaced.
+
+- With `sudo`, the files belong to the user who ran it, so you can copy the bundle as yourself. In a root shell (`sudo su -`, root login) they belong to root; the tool then prints the `chown` command for the bundle.
+- A run as root also sets bundles and debug logs of earlier runs in `/opt/weka/weka-log-collector/bundles/` and `logs/` to `0600`, without changing their owner.
+- With `--output - > file` the shell creates the file, so its mode follows your `umask`: run `umask 077` first. An `--output` that is a device or a pipe is not changed, and the target of a symlink keeps its owner.
 
 ### Anonymization (`--anonymize`)
 
