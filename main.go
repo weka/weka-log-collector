@@ -4656,11 +4656,13 @@ func runOnNode(host, command string, limit time.Duration, stdout *os.File) (stde
 	}
 	start := time.Now()
 	step(func() { err = cmd.Run() })
-	switch code := cmd.ProcessState.ExitCode(); {
-	case code == 137: // the collector was killed, its extractor can still run
-		cleanRemoteHost(host)
-	case code >= 0 && code != 255:
-		activeRemoteHosts.Delete(host)
+	if cmd.ProcessState != nil {
+		switch code := cmd.ProcessState.ExitCode(); {
+		case code == 137: // the collector was killed, its extractor can still run
+			cleanRemoteHost(host)
+		case code >= 0 && code != 255:
+			activeRemoteHosts.Delete(host)
+		}
 	}
 	stderr = redactText(strings.TrimSpace(buf.String()))
 	if err = commandError(err); err != nil {
@@ -5901,7 +5903,7 @@ func cleanRemoteHost(host string) {
 	for try := 0; try < 2; try++ {
 		cmd := groupCommand(ctx, "ssh", append(sshArgs(), sshTarget(host), remoteKillCommand(remoteBinPath()))...)
 		out, err = cmd.CombinedOutput()
-		if cmd.ProcessState.ExitCode() != -1 || ctx.Err() != nil { // -1: killed by a signal
+		if cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != -1 || ctx.Err() != nil { // nil: ssh did not start; -1: killed by a signal
 			break
 		}
 	}
